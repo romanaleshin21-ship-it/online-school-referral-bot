@@ -34,7 +34,7 @@ sudo nano /etc/online-school-bot.env
 В `/etc/online-school-bot.env` укажите `PARTNER_BOT_TOKEN`, `ADMIN_BOT_TOKEN` и `BOT_DB=/var/lib/online-school-bot/data.sqlite`. Установите файлы проекта в `/opt/online-school-bot`, назначьте их владельцем `botrunner`, затем установите пример службы:
 
 ```sh
-sudo cp deploy/online-school-bot.service.example /etc/systemd/system/online-school-bot.service
+sudo cp online-school-bot.service.example /etc/systemd/system/online-school-bot.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now online-school-bot
 sudo journalctl -u online-school-bot -f
