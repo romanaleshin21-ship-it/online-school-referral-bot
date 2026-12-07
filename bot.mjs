@@ -24,7 +24,7 @@ const save = (key,value) => run('INSERT INTO settings VALUES (?,?) ON CONFLICT(k
 const person = id => get('SELECT * FROM people WHERE id=?',id);
 const action = (p,value) => run('INSERT INTO events(partner,action) VALUES(?,?)',p,value);
 const limits = rows => rows.join('\n') || 'Пока пусто.';
-const guidePageSize = 10;
+const guidePageSize = 5;
 const courses = {
   ege: ['ЕГЭ','Подготовка к ЕГЭ по выбранному предмету.'],
   oge: ['ОГЭ','Подготовка к ОГЭ по выбранному предмету.'],
@@ -335,14 +335,12 @@ if (process.argv.includes('--self-test')) {
   assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url,'https://t.me/example_owner');
   await partner({id:11},'','terms');
   assert.equal(sent.at(-1).text,programTerms);
-  for (let page=0;page<5;page++) {
-    await partner({id:11},'',page===0?'guides':'gp:'+page);
-    const buttons=sent.at(-1).reply_markup.inline_keyboard.flat();
-    assert.deepEqual(buttons.filter(x=>x.callback_data?.startsWith('g:')).map(x=>x.callback_data),
-      Array.from({length:10},(_,i)=>'g:'+(page*10+i)));
-  }
-  await partner({id:11},'','g:49');
-  assert.ok(sent.at(-1).text.includes(guides[49][1]));
+  await partner({id:11},'','guides');
+  const guideButtons=sent.at(-1).reply_markup.inline_keyboard.flat();
+  assert.deepEqual(guideButtons.filter(x=>x.callback_data?.startsWith('g:')).map(x=>x.callback_data),
+    Array.from({length:5},(_,i)=>'g:'+i));
+  await partner({id:11},'','g:4');
+  assert.ok(sent.at(-1).text.includes(guides[4][1]));
   for (const [key,[,,url]] of Object.entries(lessons)) {
     await partner({id:11},'','lesson:'+key);
     assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url,url);
@@ -366,5 +364,6 @@ if (process.argv.includes('--self-test')) {
   console.log('Боты запущены: @'+a.username+' и @'+b.username);
   await Promise.all([poll('partner',partner),poll('admin',admin)]);
 }
+
 
 
