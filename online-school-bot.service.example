@@ -1,0 +1,22 @@
+[Unit]
+Description=Online school referral Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botrunner
+Group=botrunner
+WorkingDirectory=/opt/online-school-bot
+EnvironmentFile=/etc/online-school-bot.env
+ExecStart=/usr/bin/node /opt/online-school-bot/bot.mjs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/online-school-bot
+
+[Install]
+WantedBy=multi-user.target

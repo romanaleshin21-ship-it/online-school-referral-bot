@@ -1,0 +1,11 @@
+{
+  "name": "online-school-referral-bot",
+  "private": false,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node bot.mjs",
+    "check": "node --check bot.mjs && node --check content.mjs",
+    "owner-code": "node bot.mjs --owner-code"
+  }
+}
