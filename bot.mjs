@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { guides, invitations, lessons, programTerms } from './content.mjs';
+import { guides, invitations, lessons, programTerms, teachers, teacherIntro } from './content.mjs';
 
 const db = new DatabaseSync(process.env.BOT_DB || (process.argv.includes('--self-test') || process.argv.includes('--owner-code') ? ':memory:' : fileURLToPath(new URL('./data.sqlite', import.meta.url))));
 db.exec(`
@@ -19,8 +19,15 @@ CREATE TABLE IF NOT EXISTS states(scope TEXT, tg INTEGER, value TEXT, PRIMARY KE
 const get = (sql,...args) => db.prepare(sql).get(...args);
 const all = (sql,...args) => db.prepare(sql).all(...args);
 const run = (sql,...args) => db.prepare(sql).run(...args);
+try { db.exec('ALTER TABLE finance ADD COLUMN paid_amount INTEGER NOT NULL DEFAULT 0 CHECK(paid_amount>=0)'); }
+catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
+run('UPDATE finance SET paid_amount=amount WHERE paid=1 AND paid_amount=0');
 const setting = key => get('SELECT value FROM settings WHERE key=?',key)?.value;
 const save = (key,value) => run('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,String(value));
+if (setting('terms_version') !== 'lesson-commission-20pct-cap-2000-v1') {
+  save('terms',programTerms);
+  save('terms_version','lesson-commission-20pct-cap-2000-v1');
+}
 const person = id => get('SELECT * FROM people WHERE id=?',id);
 const action = (p,value) => run('INSERT INTO events(partner,action) VALUES(?,?)',p,value);
 const limits = rows => rows.join('\n') || 'Пока пусто.';
@@ -68,7 +75,7 @@ function partnerMenu(s,p) {
     [button('Финансы','money'),button('Ученики и менеджеры','people')],
     [button('Вопросы','questions'),button('Условия','terms')],
     [button('Как привлекать учеников','guides'),button('Курсы','courses')],
-    [button('Готовые приглашения','invitations')]
+    [button('Готовые приглашения','invitations'),button('Преподаватели','teachers')]
   ]);
 }
 async function partner(user,txt,cb) {
@@ -82,11 +89,11 @@ async function partner(user,txt,cb) {
       if (p?.id===Number(lead[1])) return s('Это твоя ссылка для учеников.',[back]);
       if (get('SELECT id FROM leads WHERE tg=?',id)) return s('Ваша заявка уже зарегистрирована.');
       state('partner',id,'lead:'+lead[1]);
-      return s('Оставьте заявку на подготовку. Напишите класс, экзамен и предмет. Команда школы получит сообщение и сможет связаться с вами в Telegram.',[[button('Отмена','cancel')]]);
+      return s('Оставьте заявку на подбор репетитора: напишите класс, экзамен, предмет и удобное время. Отправляя сообщение, вы соглашаетесь передать эти данные координатору EDUCATION TRAFFIC, чтобы он связался с вами в Telegram, уточнил цену и помог записаться на бесплатный пробный урок.',[[button('Отмена','cancel')]]);
     }
     if (p) return partnerMenu(s,p);
     const ref=/^ref_(\d+)$/.exec(start[1]||'');
-    return s('Партнёрская программа онлайн-школы.',[[button('Зарегистрироваться','join'+(ref?':'+ref[1]:''))]]);
+    return s('Партнёрская программа EDUCATION TRAFFIC по подбору репетиторов для ЕГЭ, ОГЭ, школьных предметов и олимпиад.',[[button('Зарегистрироваться','join'+(ref?':'+ref[1]:''))]]);
   }
   if (cb==='cancel') {
     state('partner',id,'');
@@ -98,9 +105,9 @@ async function partner(user,txt,cb) {
     state('partner',id,'');
     if (result.changes) {
       action(ref,'Заявка №'+result.lastInsertRowid);
-      await notify('Заявка №'+result.lastInsertRowid+' от мажордома №'+ref+'\n'+txt.slice(0,1000));
+      await notify('Новая заявка №'+result.lastInsertRowid+' от партнёра №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000));
     }
-    return s('Ваша заявка зарегистрирована.');
+    return s('Спасибо! Заявка зарегистрирована. Координатор EDUCATION TRAFFIC свяжется с вами в Telegram, уточнит стоимость и расписание и поможет записаться на бесплатный пробный урок.');
   }
   if (!p) {
     if (cb?.startsWith('join')) {
@@ -135,7 +142,7 @@ async function partner(user,txt,cb) {
   }
   if (cb) action(p.id,({
     money:'Финансы',people:'Ученики и менеджеры',students:'Список учеников',refs:'Список менеджеров',
-    questions:'Вопросы',ask:'Открыл форму вопроса',terms:'Условия',guides:'Обучение',courses:'Курсы',menu:'Главное меню'
+    questions:'Вопросы',ask:'Открыл форму вопроса',terms:'Условия',guides:'Обучение',courses:'Курсы',teachers:'Преподаватели',menu:'Главное меню'
   })[cb] || (cb.startsWith('g:')? 'Гайд: '+(guides[Number(cb.slice(2))]?.[0]||'') : cb.startsWith('c:') ? 'Курс: '+(courses[cb.slice(2)]?.[0]||'') : cb));
   if (cb==='ask') {
     state('partner',id,'question');
@@ -144,9 +151,10 @@ async function partner(user,txt,cb) {
   if (cb==='menu') state('partner',id,'');
   if (cb==='money') {
     const items=all('SELECT f.* FROM finance f JOIN leads l ON l.id=f.lead WHERE l.partner=? ORDER BY f.lead DESC',p.id);
-    const pending=items.reduce((sum,x)=>sum+(x.paid?0:x.amount),0);
-    const paid=items.reduce((sum,x)=>sum+(x.paid?x.amount:0),0);
-    return s('Начислено: '+(pending+paid)+' ₽\nОжидает выплаты: '+pending+' ₽\nВыплачено: '+paid+' ₽\n\nПоследние начисления\n'+limits(items.slice(0,25).map(x=>'Заявка №'+x.lead+' · '+x.amount+' ₽ · '+(x.paid?'выплачено':'ожидает'))),[back]);
+    const pending=items.reduce((sum,x)=>sum+(x.amount-x.paid_amount),0);
+    const paid=items.reduce((sum,x)=>sum+x.paid_amount,0);
+    const accrued=items.reduce((sum,x)=>sum+x.amount,0);
+    return s('Начислено всего: '+accrued+' ₽\nОжидает выплаты: '+pending+' ₽\nВыплачено: '+paid+' ₽\n\nПоследние начисления\n'+limits(items.slice(0,25).map(x=>'Заявка №'+x.lead+' · начислено '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽ · к выплате '+(x.amount-x.paid_amount)+' ₽')),[back]);
   }
   if (cb==='people') return s('Кого показать?',[[button('Ученики','students'),button('Менеджеры','refs')],back]);
   if (cb==='students') return s(limits(all('SELECT id,status FROM leads WHERE partner=? ORDER BY id DESC LIMIT 40',p.id).map(x=>'Заявка №'+x.id+' · '+x.status)),[back]);
@@ -174,12 +182,22 @@ async function partner(user,txt,cb) {
     const [title,body]=guides[Number(cb.slice(2))];
     return s(title+'\n\n'+body+'\n\nТвоя ссылка для учеников\n'+link(p.id,'lead'),[[button('К списку способов','gp:'+Math.floor(Number(cb.slice(2))/guidePageSize))],back]);
   }
-  if (cb==='invitations') return s('Выбери шаблон. Перед публикацией проверь правила чата и при необходимости согласуй пост с админом.',[
+  if (cb==='teachers') return s(teacherIntro+'\n\nВыбери преподавателя:',[
+    ...teachers.map(([key,name])=>[button(name,'teacher:'+key)]),back
+  ]);
+  if (cb?.startsWith('teacher:')) {
+    const teacher=teachers.find(([key])=>key===cb.slice(8));
+    if (!teacher) return s('Такого преподавателя нет в списке.',[[button('К преподавателям','teachers')],back]);
+    const [,name,subjects,experience]=teacher;
+    return s('🎓 '+name+'\n\n📚 '+subjects+'\n\n✨ '+experience+'\n\nРезультаты приведены по данным команды и не гарантируют конкретный балл. Чтобы обсудить запрос, укажи класс, экзамен, предмет и удобное время. Координатор EDUCATION TRAFFIC поможет уточнить цену и записаться на бесплатный пробный урок.',[[button('К преподавателям','teachers')],back]);
+  }
+  if (cb==='invitations') return s('Выбери шаблон. Подставь свои детали и ссылку; пиши только тем, кому это актуально. Для публикации в группе сначала проверь правила и получи разрешение администратора.',[
     ...invitations.map(([title],i)=>[button(title,'invite:'+i)]),back
   ]);
-  if (/^invite:[0-5]$/.test(cb||'')) {
+  if (/^invite:\d+$/.test(cb||'')) {
     const index=Number(cb.slice(7));
-    return s(invitations[index][1]+(index===5?'':'\n'+link(p.id,'lead')),[[button('Все приглашения','invitations')],back]);
+    const invitation=invitations[index];
+    if (invitation) return s(invitation[1]+(invitation[2]===false?'':'\n'+link(p.id,'lead')),[[button('Все приглашения','invitations')],back]);
   }
   if (cb==='courses') return s('Выбери урок.',[
     ...Object.entries(lessons).map(([k,[title]])=>[button(title,'lesson:'+k)]),
@@ -239,7 +257,7 @@ async function admin(user,txt,cb) {
     return s('Сообщение доставлено.');
   }
   if (cb==='openq'||command==='questions') return s(limits(all('SELECT * FROM questions WHERE answer IS NULL AND id>? ORDER BY id LIMIT 10',Number(arg)||0).map(x=>'№'+x.id+' · от №'+x.partner+' · '+x.body.slice(0,220)+'\n/reply '+x.id+' текст')));
-  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.*,l.partner FROM finance f JOIN leads l ON l.id=f.lead WHERE f.paid=0 AND f.lead>? ORDER BY f.lead LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · мажордом №'+x.partner+' · '+x.amount+' ₽')));
+  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.*,l.partner FROM finance f JOIN leads l ON l.id=f.lead WHERE f.amount>f.paid_amount AND f.lead>? ORDER BY f.lead LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · мажордом №'+x.partner+' · к выплате '+(x.amount-x.paid_amount)+' ₽')));
   if (command==='status') {
     const [key,keyword]=arg.split(/\s+/);
     if (!Object.hasOwn(statuses,keyword||'')) return s('Формат /status номер new|contact|paid|closed|refund');
@@ -250,23 +268,28 @@ async function admin(user,txt,cb) {
     db.exec('BEGIN IMMEDIATE');
     try {
       run('UPDATE leads SET status=? WHERE id=?',target,x.id);
-      if (target!=='оплачена') run('DELETE FROM finance WHERE lead=? AND paid=0',x.id);
       action(x.partner,'Заявка №'+x.id+' · '+target);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
-    const item=get('SELECT paid FROM finance WHERE lead=?',x.id);
-    return s('Статус обновлён.'+(target!=='оплачена'&&item?.paid?' Выплата уже проведена и сохранена в истории.':''));
+    return s('Статус заявки обновлён. Уже начисленное вознаграждение сохранено.');
   }
   if (command==='credit'||command==='paid') {
     const input=(command==='credit'?/^(\d+)\s+([1-9]\d{0,7})$/:/^(\d+)$/).exec(arg);
-    if (!input) return s(command==='credit'?'Формат /credit номер сумма_в_рублях':'Формат /paid номер');
+    if (!input) return s(command==='credit'?'Формат /credit номер стоимость_проведённого_урока_в_рублях':'Формат /paid номер');
     const x=get('SELECT * FROM leads WHERE id=?',Number(input[1]));
     if (x?.status!=='оплачена') return s('Сначала отметь оплату курса командой /status номер paid.');
-    const result=command==='credit'?
-      run('INSERT INTO finance(lead,amount) VALUES(?,?) ON CONFLICT(lead) DO NOTHING',x.id,Number(input[2])):
-      run('UPDATE finance SET paid=1 WHERE lead=? AND paid=0',x.id);
-    if (result.changes) action(x.partner,command==='credit'?'Комиссия за заявку №'+x.id:'Выплата за заявку №'+x.id);
-    return s(result.changes?'Запись обновлена.':'Начисление уже существует или ожидающей выплаты нет.');
+    if (command==='credit') {
+      const current=get('SELECT amount,paid_amount FROM finance WHERE lead=?',x.id)||{amount:0,paid_amount:0};
+      const base=Math.min(2000-current.amount,Math.round(Number(input[2])*0.2));
+      if (base<=0) return s('Лимит вознаграждения 2 000 ₽ по этому ученику уже достигнут.');
+      const amount=current.amount+base;
+      run('INSERT INTO finance(lead,amount,paid,paid_amount) VALUES(?,?,0,0) ON CONFLICT(lead) DO UPDATE SET amount=excluded.amount,paid=CASE WHEN excluded.amount<=finance.paid_amount THEN 1 ELSE 0 END',x.id,amount);
+      action(x.partner,'Комиссия '+base+' ₽ за урок по заявке №'+x.id);
+      return s('Начислено '+base+' ₽ (20% от '+Number(input[2])+' ₽). Всего по ученику: '+amount+' из 2 000 ₽. К выплате сейчас: '+(amount-current.paid_amount)+' ₽.');
+    }
+    const result=run('UPDATE finance SET paid=1,paid_amount=amount WHERE lead=? AND amount>paid_amount',x.id);
+    if (result.changes) action(x.partner,'Выплата по заявке №'+x.id);
+    return s(result.changes?'Выплата отмечена.':'Ожидающей выплаты нет.');
   }
   if (command==='terms' && arg) {
     save('terms',arg);
@@ -278,7 +301,7 @@ async function admin(user,txt,cb) {
     save('course:'+match[1],match[2]);
     return s('Описание обновлено.');
   }
-  return s('Управление программой\n\n/person 100 — карточка\n/people 0 — список\n/lead 1 — детали заявки\n/status 1 contact — статус (new, contact, paid, closed, refund)\n/leadmsg 1 текст — сообщение ученику\n/reply 1 текст — ответ мажордому\n/credit 1 1500 — записать начисление\n/paid 1 — отметить фактически выполненную выплату\n/terms текст — опубликовать условия\n/course ege описание — обновить курс (ege, oge, olymp)');
+  return s('Управление программой\n\n/person 100 — карточка\n/people 0 — список\n/lead 1 — детали заявки\n/status 1 contact — статус (new, contact, paid, closed, refund)\n/leadmsg 1 текст — сообщение ученику\n/reply 1 текст — ответ мажордому\n/credit 1 2000 — начислить 20% за проведённый и оплаченный урок стоимостью 2 000 ₽ (лимит 2 000 ₽ на ученика)\n/paid 1 — выплатить текущую сумму по заявке\n/terms текст — опубликовать условия\n/course ege описание — обновить курс (ege, oge, olymp)');
 }
 async function poll(scope,handler) {
   let offset=Number(setting('offset:'+scope)||0);
@@ -322,10 +345,10 @@ if (process.argv.includes('--self-test')) {
   await admin({id:78},'/status 1 paid');
   assert.equal(get('SELECT status FROM leads WHERE id=1').status,'новая');
   await admin({id:77},'/status 1 paid');
-  await admin({id:77},'/credit 1 1500');
-  await admin({id:77},'/credit 1 1500');
+  await admin({id:77},'/credit 1 2000');
+  await admin({id:77},'/credit 1 2000');
   await admin({id:77},'/paid 1');
-  assert.deepEqual([...Object.values(get('SELECT amount,paid FROM finance WHERE lead=1'))],[1500,1]);
+  assert.deepEqual([...Object.values(get('SELECT amount,paid,paid_amount FROM finance WHERE lead=1'))],[800,1,800]);
   await partner({id:11},'','ask');
   await partner({id:11},'Когда выплата?');
   await admin({id:77},'/reply 1 В пятницу');
@@ -346,7 +369,7 @@ if (process.argv.includes('--self-test')) {
     assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url,url);
   }
   await partner({id:11},'','invitations');
-  assert.equal(sent.at(-1).reply_markup.inline_keyboard.length,7);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard.length,invitations.length+1);
   await partner({id:11},'','invite:0');
   assert.ok(sent.at(-1).text.includes('https://t.me/example_bot?start=lead_100'));
   assert.ok(sent.some(x=>x.chat_id===77 && x.text.includes('Заявка №1 от мажордома №100')));
