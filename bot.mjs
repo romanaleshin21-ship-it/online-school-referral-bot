@@ -82,9 +82,22 @@ const owner = () => Number(setting('owner') || process.env.OWNER_TELEGRAM_ID || 
 async function notify(message) {
   if (owner()) await send('admin',owner(),message).catch(e=>{ log.log({level:'warn',scope:'admin',action:'notify_failed',error:e.message}); console.warn(e.message); });
 }
+const STATE_TTL_MINUTES = 30;
 function state(scope,id,value) {
-  if (value === undefined) return get('SELECT value FROM states WHERE scope=? AND tg=?',scope,id)?.value;
-  if (!value) return run('DELETE FROM states WHERE scope=? AND tg=?',scope,id);
+  const tsKey='state_ts:'+scope+':'+id;
+  if (value === undefined) {
+    const row=get('SELECT value FROM states WHERE scope=? AND tg=?',scope,id);
+    if (!row) return undefined;
+    const saved=Number(setting(tsKey)||0);
+    if (saved && Date.now()-saved > STATE_TTL_MINUTES*60000) {  // брошенный диалог не должен ломать следующий ввод
+      run('DELETE FROM states WHERE scope=? AND tg=?',scope,id);
+      save(tsKey,'0');
+      return undefined;
+    }
+    return row.value;
+  }
+  if (!value) { save(tsKey,'0'); return run('DELETE FROM states WHERE scope=? AND tg=?',scope,id); }
+  save(tsKey,String(Date.now()));
   return run('INSERT INTO states VALUES (?,?,?) ON CONFLICT(scope,tg) DO UPDATE SET value=excluded.value',scope,id,value);
 }
 const link = (p,type) => 'https://t.me/'+publicName+'?start='+type+'_'+p;
@@ -92,16 +105,13 @@ const studentLinkEnabled = () => setting('student_link_enabled') === '1';
 const leadLink = p => studentLinkEnabled() ? link(p.id,'lead') : null;
 function register(user,ref,extra={}) {
   const result=run('INSERT INTO people(tg,name,ref) VALUES(?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref);
-  if (result.changes && Object.keys(extra).length) {
-    for (const [key,value] of Object.entries(extra)) {
-      if (['phone','payout_card','payout_bank'].includes(key)) run('UPDATE people SET '+key+'=? WHERE tg=?',value,user.id);
-    }
-  }
+  const fields=Object.entries(extra).filter(([key,value]) => value && ['phone','payout_card','payout_bank'].includes(key));
+  for (const [key,value] of fields) run('UPDATE people SET '+key+'=? WHERE tg=?',value,user.id);
   return result;
 }
 const cleanPhone = v => { const d=String(v).replace(/[^\d+]/g,''); return /^\+?\d{10,15}$/.test(d) ? d : null; };
 const cleanCard = v => { const d=String(v).replace(/[^\d]/g,''); return /^\d{16,19}$/.test(d) ? d : null; };
-const cleanBank = v => { const t=String(v).trim().slice(0,120); return t.length>=3 ? t : null; };
+const cleanBank = v => { const t=String(v).trim().replace(/[:\n\r]/g,' ').replace(/\s+/g,' ').slice(0,120); return t.length>=3 ? t : null; };
 const mask = v => !v ? '' : String(v).replace(/\d(?=\d{4})/g,'•');
 function partnerMenu(s,p) {
   return s('Участник №'+p.id+'\nПриглашение для участников: '+link(p.id,'ref')+(leadLink(p)?'\nСсылка для учеников: '+leadLink(p):''),[
@@ -159,7 +169,7 @@ async function partner(user,txt,cb) {
       const remembered=Number(setting('invite_ref:'+id)||0)||null;
       const ref=cb.startsWith('join:')?(Number(cb.split(':')[1])||null):remembered;
       state('partner',id,'reg_phone:'+(ref||0));
-      return s('Пришли свой телефон для связи — например +7 999 123-45-67.',cancel);
+      return s('Пришли свой телефон для связи — например +7 999 123-45-67. Это нужно, чтобы координатор мог связаться по заявке.\n\nОтправляя данные, ты соглашаешься на их обработку для выплат и связи по программе; реквизиты видит только владелец проекта.',cancel);
     }
     if (current?.startsWith('reg_phone:')) {
       const inviter=Number(current.split(':')[1])||0;

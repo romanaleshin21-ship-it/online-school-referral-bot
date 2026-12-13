@@ -213,14 +213,17 @@ test('migrate создаёт уникальные частичные индек�
   handle.run('INSERT INTO leads(id,partner,tg,name,comment) VALUES(2,100,3,?,?)', 'У2', 'к');
   handle.run('INSERT INTO leads(id,partner,tg,name,comment) VALUES(3,100,4,?,?)', 'У3', 'к');
   handle.run('INSERT INTO finance(lead,amount,operation_key) VALUES(1,400,?)', 'lesson:1:a');
+  // Ключ уникален В ПРЕДЕЛАХ заявки: повтор по той же заявке — ошибка.
   assert.throws(
-    () => handle.run('INSERT INTO finance(lead,amount,operation_key) VALUES(2,400,?)', 'lesson:1:a'),
+    () => handle.run('INSERT INTO finance(lead,amount,operation_key) VALUES(1,400,?)', 'lesson:1:a'),
     /UNIQUE|constraint/i,
   );
+  // А тот же ключ у другой заявки допустим — ученики независимы.
+  handle.run('INSERT INTO finance(lead,amount,operation_key) VALUES(2,400,?)', 'lesson:1:a');
   // NULL-ключи не конфликтуют.
   handle.run('INSERT INTO finance(lead,amount,operation_key) VALUES(2,400,NULL)');
   handle.run('INSERT INTO finance(lead,amount,operation_key) VALUES(3,400,NULL)');
-  assert.equal(handle.get('SELECT count(*) AS c FROM finance').c, 3);
+  assert.equal(handle.get('SELECT count(*) AS c FROM finance').c, 4);
   handle.close();
 });
 
