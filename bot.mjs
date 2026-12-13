@@ -101,7 +101,8 @@ function state(scope,id,value) {
   return run('INSERT INTO states VALUES (?,?,?) ON CONFLICT(scope,tg) DO UPDATE SET value=excluded.value',scope,id,value);
 }
 const link = (p,type) => 'https://t.me/'+publicName+'?start='+type+'_'+p;
-const studentLinkEnabled = () => setting('student_link_enabled') === '1';
+// Главная воронка — ученики: ссылка включена по умолчанию, флаг остаётся для отключения.
+const studentLinkEnabled = () => setting('student_link_enabled') !== '0';
 const leadLink = p => studentLinkEnabled() ? link(p.id,'lead') : null;
 function register(user,ref,extra={}) {
   const result=run('INSERT INTO people(tg,name,ref) VALUES(?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref);
@@ -114,8 +115,9 @@ const cleanCard = v => { const d=String(v).replace(/[^\d]/g,''); return /^\d{16,
 const cleanBank = v => { const t=String(v).trim().replace(/[:\n\r]/g,' ').replace(/\s+/g,' ').slice(0,120); return t.length>=3 ? t : null; };
 const mask = v => !v ? '' : String(v).replace(/\d(?=\d{4})/g,'•');
 function partnerMenu(s,p) {
-  return s('Участник №'+p.id+'\nПриглашение для участников: '+link(p.id,'ref')+(leadLink(p)?'\nСсылка для учеников: '+leadLink(p):''),[
+  return s('Участник №'+p.id+'\n\n🎯 Ссылка для учеников (основное): '+(leadLink(p)||'отключена')+'\n🤝 Приглашение для участников (дополнительно): '+link(p.id,'ref'),[
     [button('Финансы','money'),button('Ученики и участники','people')],
+    [button('Ссылка для учеников','mylink'),button('Пригласить участника','myref')],
     [button('Профиль и реквизиты','profile'),button('Вопросы','questions')],
     [button('Условия','terms'),button('Курсы','courses')],
     [button('Как привлекать учеников','guides'),button('Родительские собрания','parents')],
@@ -247,6 +249,19 @@ async function partner(user,txt,cb) {
     const summary=financeSummary({db,partnerId:p.id});
     const items=all('SELECT * FROM finance WHERE partner=? ORDER BY id DESC LIMIT 25',p.id);
     return s('Начислено всего: '+summary.accrued+' ₽\nОжидает выплаты: '+summary.pending+' ₽\nВыплачено: '+summary.paid+' ₽\n\nПоследние начисления\n'+limits(items.map(x=>'Заявка №'+x.lead+' · '+(x.level===2?'второй уровень':'20%')+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽')),[back]);
+  }
+  if (cb==='mylink') {
+    const url=leadLink(p);
+    if (!url) return s('Ссылка для учеников сейчас отключена владельцем.',[[button('Профиль','profile')],back]);
+    const text='Здравствуйте! Я помогаю подобрать репетитора под цель ребёнка. Пробный урок 45–60 минут: разбор одного слабого места и честная обратная связь. Записаться можно здесь: '+url;
+    return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>',[
+      ...(copyButtons(text)||[]),
+      [button('Профиль','profile')],...back
+    ],{parse_mode:'HTML'});
+  }
+  if (cb==='myref') {
+    const url=link(p.id,'ref');
+    return s('🤝 Приглашение для участников (дополнительный доход)\n\n'+url+'\n\nЗа приведённого участника начисляется 5% от его комиссии. Это дополнительный поток: основной доход — ученики.',[[button('Профиль','profile')],back]);
   }
   if (cb==='profile') return s('👤 Профиль участника №'+p.id+'\n\nИмя: '+p.name+'\nTelegram ID: '+p.tg+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nЭти данные видишь только ты и владелец проекта.',[
     [button('Изменить телефон','prof:phone'),button('Изменить карту','prof:card')],
@@ -575,11 +590,13 @@ if (process.argv.includes('--self-test')) {
   await partner({id:11},'','invitations');
   assert.equal(sent.at(-1).reply_markup.inline_keyboard.length,invitations.length+1);
   await partner({id:11},'','invite:0');
-  assert.ok(!sent.at(-1).text.includes('start=lead_'),'ссылка ученика должна быть скрыта по умолчанию (ТЗ п.3)');
-  save('student_link_enabled','1');
-  await partner({id:11},'','invite:0');
-  assert.ok(sent.at(-1).text.includes('https://t.me/example_bot?start=lead_100'),'после включения флага ссылка выдаётся');
+  assert.ok(sent.at(-1).text.includes('https://t.me/example_bot?start=lead_100'),'ссылка ученика включена по умолчанию — это главная воронка');
+  await partner({id:11},'','mylink');
+  assert.ok(sent.at(-1).text.includes('start=lead_100'),'кнопка «Ссылка для учеников» отдаёт ссылку и готовое сообщение');
   save('student_link_enabled','0');
+  await partner({id:11},'','mylink');
+  assert.ok(sent.at(-1).text.includes('отключена владельцем'),'флаг 0 отключает ссылку — проверили обратное состояние');
+  save('student_link_enabled','1');
   assert.ok(sent.some(x=>x.chat_id===77 && x.text.includes('Новая заявка №1 от участника №100')));
   // ── регистрация по реферальной ссылке с реквизитами (ТЗ п.1, п.12) ──────────
   const newbie={id:31,first_name:'Новичок'};
