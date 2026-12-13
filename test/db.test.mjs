@@ -322,7 +322,8 @@ test('migrate на копии живой data.sqlite не теряет стро�
 
   const reopened = openDb(copy);
   const result = migrate(reopened);
-  assert.equal(result.count, MIGRATIONS.length);
+  // живая база может быть уже миграцирована — тогда применяется 0 миграций
+  assert.ok(result.count === MIGRATIONS.length || result.count === 0, 'применено либо всё, либо ничего');
 
   assert.deepEqual(counts(reopened), before, 'count(*) по всем таблицам совпал');
   assert.deepEqual(reopened.all('SELECT id,tg,name FROM people ORDER BY id'), beforeIds);
