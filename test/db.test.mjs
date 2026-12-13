@@ -145,8 +145,8 @@ test('migrate на пустой базе создаёт схему и стави
   const result = migrate(handle);
   assert.equal(result.from, 0);
   assert.equal(result.to, LATEST);
-  assert.equal(result.count, 1);
-  assert.deepEqual(result.versions, [1]);
+  assert.equal(result.count, MIGRATIONS.length);
+  assert.deepEqual(result.versions, MIGRATIONS.map((m) => m.version));
 
   const tables = handle.all("SELECT name FROM sqlite_master WHERE type='table'").map((r) => r.name);
   for (const table of [...TABLES, 'payouts', 'exports', 'logs']) {
@@ -155,7 +155,7 @@ test('migrate на пустой базе создаёт схему и стави
 
   assert.deepEqual(
     columnNames(handle, 'people').sort(),
-    ['created', 'id', 'name', 'payout', 'phone', 'ref', 'registered_at', 'tg'],
+    ['created', 'id', 'name', 'payout', 'payout_bank', 'payout_card', 'phone', 'ref', 'registered_at', 'tg'],
   );
   for (const column of ['created_at', 'paid_at', 'level', 'operation_key', 'paid_amount']) {
     assert.ok(columnNames(handle, 'finance').includes(column), `finance.${column}`);
@@ -199,7 +199,7 @@ test('повторный migrate — no-op, user_version не растёт', (t)
 test('migrate принимает и «сырой» DatabaseSync, и результат openDb()', (t) => {
   const raw = new DatabaseSync(path.join(tempDir(t), 'raw.sqlite'));
   const result = migrate(raw);
-  assert.equal(result.count, 1);
+  assert.equal(result.count, MIGRATIONS.length);
   assert.ok(raw.prepare("SELECT name FROM sqlite_master WHERE name='logs'").get());
   assert.equal(migrate(raw).count, 0);
   raw.close();
@@ -244,7 +244,7 @@ test('migrate на базе схемы bot.mjs сохраняет count(*) по 
   assert.equal(handle.get('PRAGMA user_version').user_version, 0, 'до миграции версия 0');
 
   const result = migrate(handle);
-  assert.equal(result.count, 1);
+  assert.equal(result.count, MIGRATIONS.length);
 
   assert.deepEqual(counts(handle), before, 'count(*) не изменился');
   assert.deepEqual(
@@ -297,7 +297,7 @@ test('migrate добавляет недостающие колонки на оч
   assert.equal(handle.get('SELECT count(*) AS c FROM finance').c, 1);
   assert.deepEqual(
     columnNames(handle, 'finance').sort(),
-    ['amount', 'created_at', 'lead', 'level', 'operation_key', 'paid', 'paid_amount', 'paid_at'],
+    ['amount', 'created_at', 'id', 'lead', 'level', 'operation_key', 'paid', 'paid_amount', 'paid_at', 'partner'],
   );
   assert.equal(handle.get('PRAGMA user_version').user_version, LATEST);
   assert.equal(migrate(handle).count, 0);
@@ -321,7 +321,7 @@ test('migrate на копии живой data.sqlite не теряет стро�
 
   const reopened = openDb(copy);
   const result = migrate(reopened);
-  assert.equal(result.count, 1);
+  assert.equal(result.count, MIGRATIONS.length);
 
   assert.deepEqual(counts(reopened), before, 'count(*) по всем таблицам совпал');
   assert.deepEqual(reopened.all('SELECT id,tg,name FROM people ORDER BY id'), beforeIds);

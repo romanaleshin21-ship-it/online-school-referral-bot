@@ -4,6 +4,7 @@ import { guides, invitations, lessons, programTerms, teachers, teacherIntro, par
 import { openDb, migrate, makeLogger } from './lib/db.mjs';
 import { accrueLesson, payoutLead, financeSummary, referralTree } from './lib/finance.mjs';
 import { buildExport, markExported } from './lib/export.mjs';
+import { buildXlsx, csvToRows } from './lib/xlsx.mjs';
 
 const DB_PATH = process.env.BOT_DB || (process.argv.includes('--self-test') || process.argv.includes('--owner-code') ? ':memory:' : fileURLToPath(new URL('./data.sqlite', import.meta.url)));
 const { db, get, all, run, exec, transaction } = openDb(DB_PATH);
@@ -40,13 +41,14 @@ async function api(scope,method,body={}) {
   return data.result;
 }
 const button = (text,callback_data) => ({text,callback_data});
-async function sendDocument(scope,chatId,fileName,content,caption='') {
+async function sendDocument(scope,chatId,fileName,content,caption='',mime='text/csv') {
   const boundary='----hermes'+Date.now();
   const head='--'+boundary+'\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'+chatId+
     '\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="caption"\r\n\r\n'+caption+
-    '\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="document"; filename="'+fileName+'"\r\nContent-Type: text/csv\r\n\r\n';
+    '\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="document"; filename="'+fileName+'"\r\nContent-Type: '+mime+'\r\n\r\n';
   const tail='\r\n--'+boundary+'--\r\n';
-  const body=Buffer.concat([Buffer.from(head,'utf8'),Buffer.from(content,'utf8'),Buffer.from(tail,'utf8')]);
+  const payload=Buffer.isBuffer(content)?content:Buffer.from(String(content),'utf8');
+  const body=Buffer.concat([Buffer.from(head,'utf8'),payload,Buffer.from(tail,'utf8')]);
   const response=await fetch('https://api.telegram.org/bot'+tokens[scope]+'/sendDocument',{
     method:'POST',headers:{'Content-Type':'multipart/form-data; boundary='+boundary},body,signal:AbortSignal.timeout(60000)
   });
@@ -55,9 +57,11 @@ async function sendDocument(scope,chatId,fileName,content,caption='') {
   return data.result;
 }
 const back = [button('Главное меню','menu')];
-function send(scope,id,message,rows=[]) {
-  return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{})});
+function send(scope,id,message,rows=[],extra={}) {
+  return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{}),...extra});
 }
+const htmlEscape = v => String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const copyButtons = text => text.length<=250 ? [{text:'📋 Скопировать',copy_text:{text}}] : [];
 const owner = () => Number(setting('owner') || process.env.OWNER_TELEGRAM_ID || 0);
 async function notify(message) {
   if (owner()) await send('admin',owner(),message).catch(e=>{ log.log({level:'warn',scope:'admin',action:'notify_failed',error:e.message}); console.warn(e.message); });
@@ -271,13 +275,20 @@ async function partner(user,txt,cb) {
     const [,name,subjects,experience]=teacher;
     return s('🎓 '+name+'\n\n📚 '+subjects+'\n\n✨ '+experience+'\n\nРезультаты приведены по данным команды и не гарантируют конкретный балл. Чтобы обсудить запрос, укажи класс, экзамен, предмет и удобное время. Координатор EDUCATION TRAFFIC поможет уточнить цену и записаться на бесплатный пробный урок.',[[button('К преподавателям','teachers')],back]);
   }
-  if (cb==='invitations') return s('Выбери шаблон. Подставь свои детали и ссылку; пиши только тем, кому это актуально. Для публикации в группе сначала проверь правила и получи разрешение администратора.',[
+  if (cb==='invitations') return s('Выбери шаблон — текст можно скопировать одним касанием. Пиши только тем, кому это актуально; для публикации в группе сначала получи разрешение администратора.',[
     ...invitations.map(([title],i)=>[button(title,'invite:'+i)]),back
   ]);
   if (/^invite:\d+$/.test(cb||'')) {
     const index=Number(cb.slice(7));
     const invitation=invitations[index];
-    if (invitation) return s(invitation[1]+(invitation[2]===false||!leadLink(p)?'':'\n'+leadLink(p)),[[button('Все приглашения','invitations')],back]);
+    if (invitation) {
+      const body=invitation[1]+(invitation[2]===false||!leadLink(p)?'':'\n'+leadLink(p));
+      const copy=copyButtons(body);
+      return send('partner',id,'📋 Шаблон: '+invitation[0]+'\n\n<code>'+htmlEscape(body)+'</code>\n\nНажми на текст, чтобы скопировать.',[
+        ...(copy.length?[copy]:[]),
+        [button('Все приглашения','invitations')],...back
+      ],{parse_mode:'HTML'});
+    }
   }
   if (cb==='parents') return s('🎤 '+parentMeetings.title+'\n\n'+parentMeetings.intro,[
     [button('Инструкция: как договориться','pm:steps')],
@@ -357,20 +368,25 @@ async function admin(user,txt,cb) {
     return s('📤 Выгрузка выплат в Excel (CSV, открывается двойным кликом)\n\nВыбери период:',[
       [button('Полная','exp:full'),button('За этот месяц','exp:month')],
       [button('С последней выгрузки','exp:since')],
+      [button('CSV (полная)','exp:csv:full')],
       ...adminNav
     ]);
   }
-  if (/^exp:(full|month|since)$/.test(cb||'')) {
-    const mode=cb.slice(4);
+  if (/^exp:(csv:)?(full|month|since)$/.test(cb||'')) {
+    const asCsv=cb.startsWith('exp:csv:');
+    const mode=cb.slice(asCsv?8:4);
     try {
       const lastId=mode==='since'?Number(setting('last_export_batch')||0):null;
       const result=buildExport({db,mode,sinceExportId:lastId,now:new Date()});
       if (!result.rows) return s('За выбранный период строк нет.',[[button('Выгрузка','export')],...adminNav]);
-      await sendDocument('admin',id,result.fileName,result.csv,'Выгрузка: '+mode+' · строк: '+result.rows);
+      const fileName=asCsv?result.fileName:result.fileName.replace(/\.csv$/,'.xlsx');
+      const rawRows=csvToRows(result.csv).map(r=>r.map(v=>v.startsWith("'")?v.slice(1):v));
+      const payload=asCsv?result.csv:buildXlsx({rows:rawRows});
+      await sendDocument('admin',id,fileName,payload,'Выгрузка: '+mode+' · строк: '+result.rows,asCsv?'text/csv':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       markExported({db,batchId:result.batchId,file:result.fileName,now:new Date()});
       save('last_export_batch',String(result.batchId));
       action(null,'Выгрузка '+mode+' · строк '+result.rows);
-      return s('Файл отправлен: '+result.fileName+'\nСтрок: '+result.rows+'\nПериод: '+(result.periodFrom||'—')+' … '+(result.periodTo||'—'),[[button('Выгрузка','export')],...adminNav]);
+      return s('Файл отправлен: '+fileName+'\nСтрок: '+result.rows+'\nПериод: '+(result.periodFrom||'—')+' … '+(result.periodTo||'—'),[[button('Выгрузка','export')],...adminNav]);
     } catch (error) {
       log.log({level:'error',scope:'admin',tg:id,action:'export:'+mode,error:error.message});
       return s('Не удалось сформировать выгрузку: '+error.message,[[button('Выгрузка','export')],...adminNav]);
