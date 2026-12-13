@@ -803,6 +803,10 @@ test('Атака 9. Повторный migrate на базе с данными',
     for (const table of ['people', 'leads', 'finance', 'payouts', 'exports', 'logs']) {
       assert.ok(tables.includes(table), `нет таблицы ${table}`);
     }
+    assert.equal(raw.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    // Новая people-нумерация начинается с 100, как в bot.mjs (INSERT OR IGNORE sqlite_sequence).
+    const inserted = raw.prepare('INSERT INTO people(tg, name) VALUES(501, ?)').run('Первый');
+    assert.equal(Number(inserted.lastInsertRowid), 100);
   });
 
   await t.test('9.3 · база с user_version=3 без таблиц: migrate чинит (фикс 01:29)', () => {

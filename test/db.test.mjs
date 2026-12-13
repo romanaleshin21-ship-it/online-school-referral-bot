@@ -316,6 +316,10 @@ test('migrate на копии живой data.sqlite не теряет стро�
   const dir = tempDir(t);
   const copy = path.join(dir, 'db-copy.sqlite');
   fs.copyFileSync(liveDbPath, copy);
+  // Живая база работает в WAL: без -wal/-shm копия будет пустой.
+  for (const suffix of ['-wal', '-shm']) {
+    if (fs.existsSync(liveDbPath + suffix)) fs.copyFileSync(liveDbPath + suffix, copy + suffix);
+  }
 
   const handle = openDb(copy);
   const before = counts(handle);

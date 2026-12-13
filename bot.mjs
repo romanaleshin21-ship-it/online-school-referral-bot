@@ -467,6 +467,7 @@ async function admin(user,txt,cb) {
     const lines=['Начислено '+result.level1.amount+' ₽ участнику №'+result.level1.partner+' (20%)'];
     if (result.level2) lines.push('Второй уровень: '+result.level2.amount+' ₽ участнику №'+result.level2.partner+' (5%)');
     if (result.level1.capped) lines.push('Потолок 2 000 ₽ по этому ученику достигнут.');
+    if (!input[3]) lines.push('Метка урока: '+tag+'. Для защиты от случайного повтора указывай свою: /credit '+x.id+' '+input[2]+' u-12');
     return s(lines.join('\n'));
   }
   if (command==='paid') {
