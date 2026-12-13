@@ -1,27 +1,14 @@
-import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { guides, invitations, lessons, programTerms, teachers, teacherIntro } from './content.mjs';
+import { guides, invitations, lessons, programTerms, teachers, teacherIntro, parentMeetings, presentation } from './content.mjs';
+import { openDb, migrate, makeLogger } from './lib/db.mjs';
+import { accrueLesson, payoutLead, financeSummary, referralTree } from './lib/finance.mjs';
+import { buildExport, markExported } from './lib/export.mjs';
 
-const db = new DatabaseSync(process.env.BOT_DB || (process.argv.includes('--self-test') || process.argv.includes('--owner-code') ? ':memory:' : fileURLToPath(new URL('./data.sqlite', import.meta.url))));
-db.exec(`
-PRAGMA foreign_keys=ON;
-PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY AUTOINCREMENT, tg INTEGER UNIQUE NOT NULL, name TEXT NOT NULL, ref INTEGER REFERENCES people, created TEXT DEFAULT CURRENT_TIMESTAMP);
-INSERT OR IGNORE INTO sqlite_sequence(name,seq) SELECT 'people',99 WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='people') AND NOT EXISTS(SELECT 1 FROM people);
-CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY, partner INTEGER REFERENCES people NOT NULL, tg INTEGER UNIQUE NOT NULL, name TEXT NOT NULL, username TEXT, comment TEXT NOT NULL, status TEXT DEFAULT 'новая');
-CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, partner INTEGER REFERENCES people, action TEXT, time TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS finance(lead INTEGER PRIMARY KEY REFERENCES leads, amount INTEGER NOT NULL CHECK(amount>0), paid INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY, partner INTEGER REFERENCES people, body TEXT, answer TEXT);
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS states(scope TEXT, tg INTEGER, value TEXT, PRIMARY KEY(scope,tg));
-`);
-const get = (sql,...args) => db.prepare(sql).get(...args);
-const all = (sql,...args) => db.prepare(sql).all(...args);
-const run = (sql,...args) => db.prepare(sql).run(...args);
-try { db.exec('ALTER TABLE finance ADD COLUMN paid_amount INTEGER NOT NULL DEFAULT 0 CHECK(paid_amount>=0)'); }
-catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
-run('UPDATE finance SET paid_amount=amount WHERE paid=1 AND paid_amount=0');
+const DB_PATH = process.env.BOT_DB || (process.argv.includes('--self-test') || process.argv.includes('--owner-code') ? ':memory:' : fileURLToPath(new URL('./data.sqlite', import.meta.url)));
+const { db, get, all, run, exec, transaction } = openDb(DB_PATH);
+migrate(db);
+const log = makeLogger({ db, file: process.env.BOT_LOG_FILE || (DB_PATH === ':memory:' ? null : DB_PATH + '.log') });
 const setting = key => get('SELECT value FROM settings WHERE key=?',key)?.value;
 const save = (key,value) => run('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,String(value));
 if (setting('terms_version') !== 'lesson-commission-20pct-cap-2000-v1') {
@@ -49,17 +36,31 @@ async function api(scope,method,body={}) {
     });
   } catch { throw Error('Telegram недоступен'); }
   const data = await response.json();
-  if (!data.ok) throw Error(method+' — Telegram '+data.error_code);
+  if (!data.ok) { log.log({level:'error',scope,action:method,error:'Telegram '+data.error_code+' '+(data.description||'')}); throw Error(method+' — Telegram '+data.error_code); }
   return data.result;
 }
 const button = (text,callback_data) => ({text,callback_data});
+async function sendDocument(scope,chatId,fileName,content,caption='') {
+  const boundary='----hermes'+Date.now();
+  const head='--'+boundary+'\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'+chatId+
+    '\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="caption"\r\n\r\n'+caption+
+    '\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="document"; filename="'+fileName+'"\r\nContent-Type: text/csv\r\n\r\n';
+  const tail='\r\n--'+boundary+'--\r\n';
+  const body=Buffer.concat([Buffer.from(head,'utf8'),Buffer.from(content,'utf8'),Buffer.from(tail,'utf8')]);
+  const response=await fetch('https://api.telegram.org/bot'+tokens[scope]+'/sendDocument',{
+    method:'POST',headers:{'Content-Type':'multipart/form-data; boundary='+boundary},body,signal:AbortSignal.timeout(60000)
+  });
+  const data=await response.json();
+  if (!data.ok) { log.log({level:'error',scope,action:'sendDocument',error:'Telegram '+data.error_code+' '+(data.description||'')}); throw Error('sendDocument — Telegram '+data.error_code); }
+  return data.result;
+}
 const back = [button('Главное меню','menu')];
 function send(scope,id,message,rows=[]) {
   return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{})});
 }
 const owner = () => Number(setting('owner') || process.env.OWNER_TELEGRAM_ID || 0);
 async function notify(message) {
-  if (owner()) await send('admin',owner(),message).catch(e=>console.warn(e.message));
+  if (owner()) await send('admin',owner(),message).catch(e=>{ log.log({level:'warn',scope:'admin',action:'notify_failed',error:e.message}); console.warn(e.message); });
 }
 function state(scope,id,value) {
   if (value === undefined) return get('SELECT value FROM states WHERE scope=? AND tg=?',scope,id)?.value;
@@ -67,14 +68,28 @@ function state(scope,id,value) {
   return run('INSERT INTO states VALUES (?,?,?) ON CONFLICT(scope,tg) DO UPDATE SET value=excluded.value',scope,id,value);
 }
 const link = (p,type) => 'https://t.me/'+publicName+'?start='+type+'_'+p;
-function register(user,ref) {
-  return run('INSERT INTO people(tg,name,ref) VALUES(?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref);
+const studentLinkEnabled = () => setting('student_link_enabled') === '1';
+const leadLink = p => studentLinkEnabled() ? link(p.id,'lead') : null;
+function register(user,ref,extra={}) {
+  const result=run('INSERT INTO people(tg,name,ref) VALUES(?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref);
+  if (result.changes && Object.keys(extra).length) {
+    for (const [key,value] of Object.entries(extra)) {
+      if (['phone','payout_card','payout_bank'].includes(key)) run('UPDATE people SET '+key+'=? WHERE tg=?',value,user.id);
+    }
+  }
+  return result;
 }
+const cleanPhone = v => { const d=String(v).replace(/[^\d+]/g,''); return /^\+?\d{10,15}$/.test(d) ? d : null; };
+const cleanCard = v => { const d=String(v).replace(/[^\d]/g,''); return /^\d{16,19}$/.test(d) ? d : null; };
+const cleanBank = v => { const t=String(v).trim().slice(0,120); return t.length>=3 ? t : null; };
+const mask = v => !v ? '' : String(v).replace(/\d(?=\d{4})/g,'•');
 function partnerMenu(s,p) {
-  return s('Мажордом №'+p.id+'\nПриглашение для мажордомов: '+link(p.id,'ref')+'\nСсылка для учеников: '+link(p.id,'lead'),[
-    [button('Финансы','money'),button('Ученики и менеджеры','people')],
+  return s('Участник №'+p.id+'\nПриглашение для участников: '+link(p.id,'ref')+(leadLink(p)?'\nСсылка для учеников: '+leadLink(p):''),[
+    [button('Финансы','money'),button('Ученики и участники','people')],
+    [button('Профиль и реквизиты','profile'),button('Вопросы','questions')],
     [button('Вопросы','questions'),button('Условия','terms')],
     [button('Как привлекать учеников','guides'),button('Курсы','courses')],
+    [button('Родительские собрания','parents'),button('Преподаватели','teachers')],
     [button('Готовые приглашения','invitations'),button('Преподаватели','teachers')]
   ]);
 }
@@ -93,7 +108,14 @@ async function partner(user,txt,cb) {
     }
     if (p) return partnerMenu(s,p);
     const ref=/^ref_(\d+)$/.exec(start[1]||'');
-    return s('Партнёрская программа EDUCATION TRAFFIC по подбору репетиторов для ЕГЭ, ОГЭ, школьных предметов и олимпиад.',[[button('Зарегистрироваться','join'+(ref?':'+ref[1]:''))]]);
+    const inviter=ref&&person(Number(ref[1]));
+    if (inviter) {
+      state('partner',id,'reg_phone:'+inviter.id);
+      action(inviter.id,'Переход по ссылке');
+      await notify('По ссылке №'+inviter.id+' пришёл новый участник: '+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id).catch(()=>{});
+      return s('Привет, '+user.first_name+'! Тебя пригласил участник №'+inviter.id+' '+inviter.name+'.\n\nЗарегистрируемся за минуту. Пришли свой телефон для связи — например +7 999 123-45-67.',[[button('Отмена','cancel')]]);
+    }
+    return s('Партнёрская программа EDUCATION TRAFFIC по подбору репетиторов для ЕГЭ, ОГЭ, школьных предметов и олимпиад.',[[button('Зарегистрироваться','join')]]);
   }
   if (cb==='cancel') {
     state('partner',id,'');
@@ -105,30 +127,66 @@ async function partner(user,txt,cb) {
     state('partner',id,'');
     if (result.changes) {
       action(ref,'Заявка №'+result.lastInsertRowid);
-      await notify('Новая заявка №'+result.lastInsertRowid+' от партнёра №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000));
+      await notify('Новая заявка №'+result.lastInsertRowid+' от участника №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000));
     }
     return s('Спасибо! Заявка зарегистрирована. Координатор EDUCATION TRAFFIC свяжется с вами в Telegram, уточнит стоимость и расписание и поможет записаться на бесплатный пробный урок.');
   }
   if (!p) {
-    if (cb?.startsWith('join')) {
-      const ref=Number(cb.split(':')[1]);
-      state('partner',id,'join');
-      return s('Кто тебя пригласил? Введи номер мажордома.',[
-        ...(ref&&person(ref)?[[button('Пригласил №'+ref,'ref:'+ref)]]:[]),
-        [button('Пришёл сам','ref:none')]
-      ]);
+    const cancel=[[button('Отмена','cancel')]];
+    // старт цепочки: пригласивший уже известен (из ссылки) или спрашиваем позже
+    if (cb?.startsWith('join') || cb==='reg_start') {
+      const ref=cb.startsWith('join:')?Number(cb.split(':')[1])||null:null;
+      state('partner',id,'reg_phone:'+(ref||0));
+      return s('Пришли свой телефон для связи — например +7 999 123-45-67.',cancel);
     }
-    if (current==='join' && (txt || cb?.startsWith('ref:'))) {
-      const input=cb?cb.slice(4):txt;
-      const ref=input==='none'?null:/^\d{3,12}$/.test(input)?Number(input):0;
-      if (ref!==null && !person(ref)) return s('Такого номера нет. Введи другой номер или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')]]);
-      const result=register(user,ref);
+    if (current?.startsWith('reg_phone:')) {
+      const inviter=Number(current.split(':')[1])||0;
+      if (cb==='skip:phone') { state('partner',id,'reg_card:'+inviter); return s('Телефон пропущен. Пришли номер карты для выплат — 16–19 цифр.',cancel); }
+      if (cb==='skip:card') { state('partner',id,'reg_bank:'+inviter); return s('Карта пропущена. Напиши, на какой банк переводить — например Сбербанк.',cancel); }
+      if (cb==='skip:bank') { state('partner',id,'reg_ref:'+inviter); return s('Банк пропущен. Кто тебя пригласил? Введи номер участника или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]); }
+      const phone=cleanPhone(txt||'');
+      if (!phone) return s('Не понял номер. Пришли телефон цифрами, например +7 999 123-45-67.',[...cancel,[button('Пропустить','skip:phone')]]);
+      state('partner',id,'reg_card:'+inviter+':'+phone);
+      return s('Телефон сохранён. Пришли номер карты для выплат — 16–19 цифр.',[...cancel,[button('Пропустить','skip:card')]]);
+    }
+    if (current?.startsWith('reg_card:')) {
+      const [,inv,phone]=current.split(':');
+      if (cb==='skip:card') { state('partner',id,'reg_bank:'+inv+':'+(phone||'')); return s('Карта пропущена. Напиши, на какой банк переводить — например Сбербанк.',cancel); }
+      const card=cleanCard(txt||'');
+      if (!card) return s('Не понял номер карты. Пришли 16–19 цифр без пробелов.',[...cancel,[button('Пропустить','skip:card')]]);
+      state('partner',id,'reg_bank:'+inv+':'+(phone||'')+':'+card);
+      return s('Карта сохранена. Напиши, на какой банк переводить — например Сбербанк.',[...cancel,[button('Пропустить','skip:bank')]]);
+    }
+    if (current?.startsWith('reg_bank:')) {
+      const [,inv,phone,card]=current.split(':');
+      if (cb==='skip:bank') { state('partner',id,'reg_ref:'+inv+':'+(phone||'')+':'+(card||'')); return s('Банк пропущен. Кто тебя пригласил? Введи номер участника или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]); }
+      const bank=cleanBank(txt||'');
+      if (!bank) return s('Напиши название банка текстом — например Сбербанк или Т-Банк.',[...cancel,[button('Пропустить','skip:bank')]]);
+      const nextRef=Number(inv)>0?String(Number(inv)):'';
+      state('partner',id,'reg_ref:'+nextRef+':'+(phone||'')+':'+(card||'')+':'+bank);
+      if (nextRef) return partner(user,'','ref:'+nextRef);  // пригласивший из ссылки — регистрируем сразу
+      return s('Данные для выплат сохранены. Кто тебя пригласил? Введи номер участника или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]);
+    }
+    if (current?.startsWith('reg_ref:')) {
+      const [,inv,phone,card,bank]=current.split(':');
+      const input=(cb?.startsWith('ref:')?cb.slice(4):(txt||'').trim()).replace(/^ref:/,'');
+      let ref=null;
+      if (input==='none') ref=null;
+      else {
+        const num=/^\d{3,12}$/.test(input)?Number(input):0;
+        if (!num) return s('Не понял номер. Введи номер участника или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]);
+        if (!person(num)) return s('Такого номера нет. Введи другой или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]);
+        ref=num;
+      }
+      const result=register(user,ref,{phone,payout_card:card,payout_bank:bank});
       const newPartner=get('SELECT * FROM people WHERE tg=?',id);
       state('partner',id,'');
       if (result.changes) {
         action(newPartner.id,'Регистрация');
-        await notify('Новый мажордом №'+newPartner.id+' — '+newPartner.name+'\n'+(ref?'Пригласил №'+ref:'Пришёл самостоятельно'));
+        await notify('Новый участник №'+newPartner.id+' — '+newPartner.name+'\n'+(ref?'Пригласил №'+ref:'Пришёл самостоятельно')+'\nТелефон: '+(phone||'—')+'\nКарта: '+(card||'—')+'\nБанк: '+(bank||'—'));
       }
+      const human=(phone||card||bank)?'Данные для выплат сохранены. ':'';
+      await s(human+'Готово! Твой номер — №'+newPartner.id+'.');
       return partnerMenu(s,newPartner);
     }
     return s('Сначала зарегистрируйся.',[[button('Зарегистрироваться','join')]]);
@@ -141,7 +199,7 @@ async function partner(user,txt,cb) {
     return s('Вопрос отправлен.',[back]);
   }
   if (cb) action(p.id,({
-    money:'Финансы',people:'Ученики и менеджеры',students:'Список учеников',refs:'Список менеджеров',
+    money:'Финансы',people:'Ученики и участники',students:'Список учеников',refs:'Список участников',
     questions:'Вопросы',ask:'Открыл форму вопроса',terms:'Условия',guides:'Обучение',courses:'Курсы',teachers:'Преподаватели',menu:'Главное меню'
   })[cb] || (cb.startsWith('g:')? 'Гайд: '+(guides[Number(cb.slice(2))]?.[0]||'') : cb.startsWith('c:') ? 'Курс: '+(courses[cb.slice(2)]?.[0]||'') : cb));
   if (cb==='ask') {
@@ -150,17 +208,39 @@ async function partner(user,txt,cb) {
   }
   if (cb==='menu') state('partner',id,'');
   if (cb==='money') {
-    const items=all('SELECT f.* FROM finance f JOIN leads l ON l.id=f.lead WHERE l.partner=? ORDER BY f.lead DESC',p.id);
-    const pending=items.reduce((sum,x)=>sum+(x.amount-x.paid_amount),0);
-    const paid=items.reduce((sum,x)=>sum+x.paid_amount,0);
-    const accrued=items.reduce((sum,x)=>sum+x.amount,0);
-    return s('Начислено всего: '+accrued+' ₽\nОжидает выплаты: '+pending+' ₽\nВыплачено: '+paid+' ₽\n\nПоследние начисления\n'+limits(items.slice(0,25).map(x=>'Заявка №'+x.lead+' · начислено '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽ · к выплате '+(x.amount-x.paid_amount)+' ₽')),[back]);
+    const summary=financeSummary({db,partnerId:p.id});
+    const items=all('SELECT * FROM finance WHERE partner=? ORDER BY id DESC LIMIT 25',p.id);
+    return s('Начислено всего: '+summary.accrued+' ₽\nОжидает выплаты: '+summary.pending+' ₽\nВыплачено: '+summary.paid+' ₽\n\nПоследние начисления\n'+limits(items.map(x=>'Заявка №'+x.lead+' · '+(x.level===2?'второй уровень':'20%')+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽')),[back]);
   }
-  if (cb==='people') return s('Кого показать?',[[button('Ученики','students'),button('Менеджеры','refs')],back]);
+  if (cb==='profile') return s('👤 Профиль участника №'+p.id+'\n\nИмя: '+p.name+'\nTelegram ID: '+p.tg+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nЭти данные видишь только ты и владелец проекта.',[
+    [button('Изменить телефон','prof:phone'),button('Изменить карту','prof:card')],
+    [button('Изменить банк','prof:bank')],back
+  ]);
+  if (/^prof:(phone|card|bank)$/.test(cb||'')) {
+    state('partner',id,'prof:'+cb.slice(5));
+    const hint={phone:'Телефон в формате +7 999 123-45-67',card:'Номер карты, 16–19 цифр',bank:'Название банка, например Сбербанк'}[cb.slice(5)];
+    return s('Пришли новое значение. '+hint,[[button('Отмена','cancel')]]);
+  }
+  if (current?.startsWith('prof:') && txt && !cb) {
+    const field=current.split(':')[1];
+    const value=field==='phone'?cleanPhone(txt):field==='card'?cleanCard(txt):cleanBank(txt);
+    if (!value) { state('partner',id,''); return s('Не похоже на корректное значение — данные не изменены.',[[button('Профиль','profile')],back]); }
+    const column={phone:'phone',card:'payout_card',bank:'payout_bank'}[field];
+    run('UPDATE people SET '+column+'=? WHERE id=?',value,p.id);
+    state('partner',id,'');
+    action(p.id,'Обновил '+field);
+    return s('Сохранено.',[[button('Профиль','profile')],back]);
+  }
+  if (cb==='people') return s('Кого показать?',[[button('Ученики','students'),button('Участники','refs')],back]);
   if (cb==='students') return s(limits(all('SELECT id,status FROM leads WHERE partner=? ORDER BY id DESC LIMIT 40',p.id).map(x=>'Заявка №'+x.id+' · '+x.status)),[back]);
-  if (cb==='refs') return s(limits(all('SELECT id,name FROM people WHERE ref=? ORDER BY id DESC LIMIT 40',p.id).map(x=>'№'+x.id+' · '+x.name)),[back]);
+  if (cb==='refs') {
+    const tree=referralTree({db,partnerId:p.id,depth:2});
+    const first=tree.level1.map(x=>'№'+x.id+' · '+x.name).join('\n')||'—';
+    const second=tree.level2.map(x=>'№'+x.id+' · '+x.name+' · через №'+x.via).join('\n')||'—';
+    return s('Первый уровень ('+tree.level1.length+')\n'+first+'\n\nВторой уровень ('+tree.level2.length+')\n'+second+'\n\nЗа второй уровень начисляется 5% от твоей комиссии.',[back]);
+  }
   if (cb==='questions') {
-    const username=setting('owner_username');
+    const username=setting('owner_contact')||setting('owner_username');
     const contact=username?'https://t.me/'+username:owner()?'tg://user?id='+owner():null;
     return s('По всем вопросам пиши владельцу проекта в Telegram.'+(username?'\n@'+username:''),[
       ...(contact?[[{text:'Написать владельцу',url:contact}]]:[]),back
@@ -180,7 +260,7 @@ async function partner(user,txt,cb) {
   }
   if (cb?.startsWith('g:') && guides[Number(cb.slice(2))]) {
     const [title,body]=guides[Number(cb.slice(2))];
-    return s(title+'\n\n'+body+'\n\nТвоя ссылка для учеников\n'+link(p.id,'lead'),[[button('К списку способов','gp:'+Math.floor(Number(cb.slice(2))/guidePageSize))],back]);
+    return s(title+'\n\n'+body+(leadLink(p)?'\n\nТвоя ссылка для учеников\n'+leadLink(p):''),[[button('К списку способов','gp:'+Math.floor(Number(cb.slice(2))/guidePageSize))],back]);
   }
   if (cb==='teachers') return s(teacherIntro+'\n\nВыбери преподавателя:',[
     ...teachers.map(([key,name])=>[button(name,'teacher:'+key)]),back
@@ -197,7 +277,22 @@ async function partner(user,txt,cb) {
   if (/^invite:\d+$/.test(cb||'')) {
     const index=Number(cb.slice(7));
     const invitation=invitations[index];
-    if (invitation) return s(invitation[1]+(invitation[2]===false?'':'\n'+link(p.id,'lead')),[[button('Все приглашения','invitations')],back]);
+    if (invitation) return s(invitation[1]+(invitation[2]===false||!leadLink(p)?'':'\n'+leadLink(p)),[[button('Все приглашения','invitations')],back]);
+  }
+  if (cb==='parents') return s('🎤 '+parentMeetings.title+'\n\n'+parentMeetings.intro,[
+    [button('Инструкция: как договориться','pm:steps')],
+    [button('Презентация (5 слайдов)','pm:slides'),button('Чек-лист родителям','pm:handout')],
+    back
+  ]);
+  if (cb==='pm:steps') return s('🎤 '+parentMeetings.title+' — инструкция\n\n'+parentMeetings.steps.map((t,i)=>(i+1)+'. '+t).join('\n\n')+'\n\nПравила\n'+parentMeetings.rules.map(r=>'• '+r).join('\n'),[[button('К презентации','pm:slides')],back]);
+  if (cb==='pm:handout') return s('📋 '+presentation.handout,[[button('К презентации','pm:slides')],back]);
+  if (cb==='pm:slides') return s('📊 '+presentation.title+'\n\nВыбери слайд:',[
+    ...presentation.slides.map(([title],i)=>[button((i+1)+'. '+title.replace(/^Слайд \d+\. /,''),'pm:slide:'+i)]),back
+  ]);
+  if (/^pm:slide:\d+$/.test(cb||'')) {
+    const [title,body]=presentation.slides[Number(cb.slice(9))]||[];
+    if (!title) return s('Слайд не найден.',[[button('К слайдам','pm:slides')],back]);
+    return s(title+'\n\n'+body,[[button('К слайдам','pm:slides')],back]);
   }
   if (cb==='courses') return s('Выбери урок.',[
     ...Object.entries(lessons).map(([k,[title]])=>[button(title,'lesson:'+k)]),
@@ -210,11 +305,11 @@ async function partner(user,txt,cb) {
   if (cb==='school_courses') return s('Выбери направление.',[...Object.entries(courses).map(([k,[title]])=>[button(title,'c:'+k)]),[button('Все уроки','courses')],back]);
   if (cb?.startsWith('c:') && courses[cb.slice(2)]) {
     const k=cb.slice(2);
-    return s(courses[k][0]+'\n\n'+(setting('course:'+k)||courses[k][1])+'\n\nСсылка для заявок: '+link(p.id,'lead'),[[button('Программы школы','school_courses')],back]);
+    return s(courses[k][0]+'\n\n'+(setting('course:'+k)||courses[k][1])+(leadLink(p)?'\n\nСсылка для заявок: '+leadLink(p):''),[[button('Программы школы','school_courses')],back]);
   }
   return partnerMenu(s,p);
 }
-const adminNav=[[button('Мажордомы','list'),button('Заявки','leads')],[button('Вопросы','openq'),button('Выплаты','payments')],[button('Управление','help')]];
+const adminNav=[[button('Участники','list'),button('Заявки','leads')],[button('Вопросы','openq'),button('Выплаты','payments')],[button('Выгрузка в Excel','export'),button('Управление','help')]];
 async function admin(user,txt,cb) {
   const id=user.id,s=(t,r=adminNav)=>send('admin',id,t,r);
   if (!owner() && txt.startsWith('/claim ')) {
@@ -234,16 +329,16 @@ async function admin(user,txt,cb) {
   }
   if (cb?.startsWith('p:') || command==='person') {
     const p=person(Number(cb?.slice(2)||arg));
-    if (!p) return s('Мажордом не найден.');
+    if (!p) return s('Участник не найден.');
     const history=all('SELECT * FROM events WHERE partner=? ORDER BY id DESC LIMIT 15',p.id);
-    return s('№'+p.id+' · '+p.name+'\nРегистрация (UTC): '+p.created+'\nПригласил: '+(p.ref||'самостоятельно')+'\n\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nМенеджеры\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
+    return s('№'+p.id+' · '+p.name+'\nРегистрация (UTC): '+p.created+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
   }
   if (cb==='leads'||command==='leads') {
     return s(limits(all('SELECT * FROM leads WHERE id>? ORDER BY id LIMIT 20',Number(arg)||0).map(x=>'№'+x.id+' · '+x.status+' · от №'+x.partner+' · /lead '+x.id)));
   }
   if (command==='lead') {
     const x=get('SELECT * FROM leads WHERE id=?',Number(arg));
-    return s(x?'Заявка №'+x.id+' · '+x.status+'\nМажордом №'+x.partner+'\n'+x.name+' · '+(x.username?'@'+x.username:'Telegram ID '+x.tg)+'\n'+x.comment+'\n\n/leadmsg '+x.id+' текст':'Заявка не найдена.');
+    return s(x?'Заявка №'+x.id+' · '+x.status+'\nУчастник №'+x.partner+'\n'+x.name+' · '+(x.username?'@'+x.username:'Telegram ID '+x.tg)+'\n'+x.comment+'\n\n/leadmsg '+x.id+' текст':'Заявка не найдена.');
   }
   if (command==='leadmsg' || command==='reply') {
     const parsed=/^(\d+)\s+([\s\S]+)$/.exec(arg);
@@ -257,7 +352,30 @@ async function admin(user,txt,cb) {
     return s('Сообщение доставлено.');
   }
   if (cb==='openq'||command==='questions') return s(limits(all('SELECT * FROM questions WHERE answer IS NULL AND id>? ORDER BY id LIMIT 10',Number(arg)||0).map(x=>'№'+x.id+' · от №'+x.partner+' · '+x.body.slice(0,220)+'\n/reply '+x.id+' текст')));
-  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.*,l.partner FROM finance f JOIN leads l ON l.id=f.lead WHERE f.amount>f.paid_amount AND f.lead>? ORDER BY f.lead LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · мажордом №'+x.partner+' · к выплате '+(x.amount-x.paid_amount)+' ₽')));
+  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.*,l.partner FROM finance f JOIN leads l ON l.id=f.lead WHERE f.amount>f.paid_amount AND f.lead>? ORDER BY f.lead LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · участник №'+x.partner+' · к выплате '+(x.amount-x.paid_amount)+' ₽')));
+  if (cb==='export'||command==='export') {
+    return s('📤 Выгрузка выплат в Excel (CSV, открывается двойным кликом)\n\nВыбери период:',[
+      [button('Полная','exp:full'),button('За этот месяц','exp:month')],
+      [button('С последней выгрузки','exp:since')],
+      ...adminNav
+    ]);
+  }
+  if (/^exp:(full|month|since)$/.test(cb||'')) {
+    const mode=cb.slice(4);
+    try {
+      const lastId=mode==='since'?Number(setting('last_export_batch')||0):null;
+      const result=buildExport({db,mode,sinceExportId:lastId,now:new Date()});
+      if (!result.rows) return s('За выбранный период строк нет.',[[button('Выгрузка','export')],...adminNav]);
+      await sendDocument('admin',id,result.fileName,result.csv,'Выгрузка: '+mode+' · строк: '+result.rows);
+      markExported({db,batchId:result.batchId,file:result.fileName,now:new Date()});
+      save('last_export_batch',String(result.batchId));
+      action(null,'Выгрузка '+mode+' · строк '+result.rows);
+      return s('Файл отправлен: '+result.fileName+'\nСтрок: '+result.rows+'\nПериод: '+(result.periodFrom||'—')+' … '+(result.periodTo||'—'),[[button('Выгрузка','export')],...adminNav]);
+    } catch (error) {
+      log.log({level:'error',scope:'admin',tg:id,action:'export:'+mode,error:error.message});
+      return s('Не удалось сформировать выгрузку: '+error.message,[[button('Выгрузка','export')],...adminNav]);
+    }
+  }
   if (command==='status') {
     const [key,keyword]=arg.split(/\s+/);
     if (!Object.hasOwn(statuses,keyword||'')) return s('Формат /status номер new|contact|paid|closed|refund');
@@ -273,23 +391,42 @@ async function admin(user,txt,cb) {
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return s('Статус заявки обновлён. Уже начисленное вознаграждение сохранено.');
   }
-  if (command==='credit'||command==='paid') {
-    const input=(command==='credit'?/^(\d+)\s+([1-9]\d{0,7})$/:/^(\d+)$/).exec(arg);
-    if (!input) return s(command==='credit'?'Формат /credit номер стоимость_проведённого_урока_в_рублях':'Формат /paid номер');
+  if (command==='credit') {
+    const input=/^(\d+)\s+([1-9]\d{0,7})(?:\s+(\S{1,32}))?$/.exec(arg);
+    if (!input) return s('Формат: /credit номер_заявки стоимость_урока [метка_урока]\nПример: /credit 1 2000 u12\nМетка защищает от повторного начисления за тот же урок.');
     const x=get('SELECT * FROM leads WHERE id=?',Number(input[1]));
     if (x?.status!=='оплачена') return s('Сначала отметь оплату курса командой /status номер paid.');
-    if (command==='credit') {
-      const current=get('SELECT amount,paid_amount FROM finance WHERE lead=?',x.id)||{amount:0,paid_amount:0};
-      const base=Math.min(2000-current.amount,Math.round(Number(input[2])*0.2));
-      if (base<=0) return s('Лимит вознаграждения 2 000 ₽ по этому ученику уже достигнут.');
-      const amount=current.amount+base;
-      run('INSERT INTO finance(lead,amount,paid,paid_amount) VALUES(?,?,0,0) ON CONFLICT(lead) DO UPDATE SET amount=excluded.amount,paid=CASE WHEN excluded.amount<=finance.paid_amount THEN 1 ELSE 0 END',x.id,amount);
-      action(x.partner,'Комиссия '+base+' ₽ за урок по заявке №'+x.id);
-      return s('Начислено '+base+' ₽ (20% от '+Number(input[2])+' ₽). Всего по ученику: '+amount+' из 2 000 ₽. К выплате сейчас: '+(amount-current.paid_amount)+' ₽.');
+    const tag=input[3]||('auto-'+String(Date.now()).slice(-6));
+    const result=accrueLesson({db,leadId:x.id,lessonCostRub:Number(input[2]),eventKey:'lesson:'+x.id+':'+tag,now:new Date()});
+    if (!result.ok) return s('Не начислено: '+(result.error||'ошибка расчёта'));
+    if (result.alreadyExists) return s('Этот урок уже учтён (метка '+tag+'). Повторно не начисляю.');
+    action(x.partner,'Комиссия '+result.level1.amount+' ₽ за урок по заявке №'+x.id);
+    const lines=['Начислено '+result.level1.amount+' ₽ участнику №'+result.level1.partner+' (20%)'];
+    if (result.level2) lines.push('Второй уровень: '+result.level2.amount+' ₽ участнику №'+result.level2.partner+' (5%)');
+    if (result.level1.capped) lines.push('Потолок 2 000 ₽ по этому ученику достигнут.');
+    return s(lines.join('\n'));
+  }
+  if (command==='paid') {
+    const input=/^(\d+)$/.exec(arg);
+    if (!input) return s('Формат: /paid номер_заявки');
+    const x=get('SELECT * FROM leads WHERE id=?',Number(input[1]));
+    if (!x) return s('Заявка не найдена.');
+    const result=payoutLead({db,leadId:x.id,now:new Date()});
+    if (!result.ok) return s('Не выплачено: '+(result.error||'ошибка'));
+    if (!result.amount) return s('Ожидающей выплаты нет.');
+    action(x.partner,'Выплата '+result.amount+' ₽ по заявке №'+x.id);
+    return s('Выплачено '+result.amount+' ₽: '+result.rows.map(r=>'№'+r.partner+' '+r.amount+' ₽ (уровень '+r.level+')').join(', '));
+  }
+  if (command==='contact') {
+    const value=(arg||'').trim().replace(/^@/,'');
+    if (!value) {
+      const current=setting('owner_username');
+      return s('Контакт для вопросов: '+(current?'@'+current:'не задан')+'\n\n/contact @username — задать\n/contact auto — брать ваш username автоматически');
     }
-    const result=run('UPDATE finance SET paid=1,paid_amount=amount WHERE lead=? AND amount>paid_amount',x.id);
-    if (result.changes) action(x.partner,'Выплата по заявке №'+x.id);
-    return s(result.changes?'Выплата отмечена.':'Ожидающей выплаты нет.');
+    if (value==='auto') { run('DELETE FROM settings WHERE key=?','owner_contact'); return s('Контакт снова берётся из вашего профиля.'); }
+    if (!/^[A-Za-z0-9_]{4,32}$/.test(value)) return s('Некорректный username. Пример: /contact @flago33');
+    save('owner_contact',value);
+    return s('Контакт для вопросов: @'+value);
   }
   if (command==='terms' && arg) {
     save('terms',arg);
@@ -301,7 +438,7 @@ async function admin(user,txt,cb) {
     save('course:'+match[1],match[2]);
     return s('Описание обновлено.');
   }
-  return s('Управление программой\n\n/person 100 — карточка\n/people 0 — список\n/lead 1 — детали заявки\n/status 1 contact — статус (new, contact, paid, closed, refund)\n/leadmsg 1 текст — сообщение ученику\n/reply 1 текст — ответ мажордому\n/credit 1 2000 — начислить 20% за проведённый и оплаченный урок стоимостью 2 000 ₽ (лимит 2 000 ₽ на ученика)\n/paid 1 — выплатить текущую сумму по заявке\n/terms текст — опубликовать условия\n/course ege описание — обновить курс (ege, oge, olymp)');
+  return s('Управление программой\n\n/person 100 — карточка\n/people 0 — список\n/lead 1 — детали заявки\n/status 1 contact — статус (new, contact, paid, closed, refund)\n/leadmsg 1 текст — сообщение ученику\n/reply 1 текст — ответ участнику\n/contact @username — контакт для вопросов (auto — из профиля)\n/export — выгрузка выплат (полная, за месяц, с последней)\n/credit 1 2000 — начислить 20% за проведённый и оплаченный урок стоимостью 2 000 ₽ (лимит 2 000 ₽ на ученика)\n/paid 1 — выплатить текущую сумму по заявке\n/terms текст — опубликовать условия\n/course ege описание — обновить курс (ege, oge, olymp)');
 }
 async function poll(scope,handler) {
   let offset=Number(setting('offset:'+scope)||0);
@@ -312,12 +449,14 @@ async function poll(scope,handler) {
         const q=u.callback_query, msg=u.message||q?.message, user=q?.from||msg?.from;
         if (msg?.chat.type==='private' && user) {
           if (q) await api(scope,'answerCallbackQuery',{callback_query_id:q.id}).catch(()=>{});
-          await handler(user,q?'':msg?.text?.trim()||'',q?.data).catch(e=>console.warn(scope+' '+e.message));
+          log.log({level:'info',scope,tg:user.id,action:q?('cb:'+(q.data||'')):('msg:'+(msg?.text||'').slice(0,120))});
+          await handler(user,q?'':msg?.text?.trim()||'',q?.data).catch(e=>{ log.log({level:'error',scope,tg:user.id,action:'handler',error:e.message}); console.warn(scope+' '+e.message); });
         }
         offset=u.update_id+1;
         save('offset:'+scope,offset);
       }
     } catch (e) {
+      log.log({level:'error',scope,action:'poll',error:e.message});
       console.warn(scope+' '+e.message);
       await new Promise(resolve=>setTimeout(resolve,2500));
     }
@@ -348,7 +487,8 @@ if (process.argv.includes('--self-test')) {
   await admin({id:77},'/credit 1 2000');
   await admin({id:77},'/credit 1 2000');
   await admin({id:77},'/paid 1');
-  assert.deepEqual([...Object.values(get('SELECT amount,paid,paid_amount FROM finance WHERE lead=1'))],[800,1,800]);
+  const agg=get('SELECT SUM(amount) amount, SUM(paid_amount) paid_amount, MIN(paid) paid FROM finance WHERE lead=1');
+  assert.deepEqual([agg.amount,agg.paid,agg.paid_amount],[800,1,800]);
   await partner({id:11},'','ask');
   await partner({id:11},'Когда выплата?');
   await admin({id:77},'/reply 1 В пятницу');
@@ -371,9 +511,50 @@ if (process.argv.includes('--self-test')) {
   await partner({id:11},'','invitations');
   assert.equal(sent.at(-1).reply_markup.inline_keyboard.length,invitations.length+1);
   await partner({id:11},'','invite:0');
-  assert.ok(sent.at(-1).text.includes('https://t.me/example_bot?start=lead_100'));
-  assert.ok(sent.some(x=>x.chat_id===77 && x.text.includes('Заявка №1 от мажордома №100')));
-  console.log('Проверены регистрация, приглашение, заявка, ограничение доступа, выплаты и ответы.');
+  assert.ok(!sent.at(-1).text.includes('start=lead_'),'ссылка ученика должна быть скрыта по умолчанию (ТЗ п.3)');
+  save('student_link_enabled','1');
+  await partner({id:11},'','invite:0');
+  assert.ok(sent.at(-1).text.includes('https://t.me/example_bot?start=lead_100'),'после включения флага ссылка выдаётся');
+  save('student_link_enabled','0');
+  assert.ok(sent.some(x=>x.chat_id===77 && x.text.includes('Новая заявка №1 от участника №100')));
+  // ── регистрация по реферальной ссылке с реквизитами (ТЗ п.1, п.12) ──────────
+  const newbie={id:31,first_name:'Новичок'};
+  await partner(newbie,'/start ref_100');
+  assert.ok(sent.at(-1).text.includes('Тебя пригласил участник №100'),'приветствие называет пригласившего');
+  await partner(newbie,'+7 999 111-22-33');
+  await partner(newbie,'4276 1234 5678 9012');
+  await partner(newbie,'Сбербанк');
+  const nb=get('SELECT * FROM people WHERE tg=?',newbie.id);
+  assert.equal(nb.ref,100,'реферал закреплён автоматически');
+  assert.equal(nb.phone,'+79991112233');
+  assert.equal(nb.payout_card,'4276123456789012');
+  assert.equal(nb.payout_bank,'Сбербанк');
+  await partner(newbie,'','profile');
+  assert.ok(sent.at(-1).text.includes('4276123456789012'),'профиль показывает реквизиты участнику');
+  // ── второй уровень 5% (ТЗ п.7, п.8) ────────────────────────────────────────
+  const student2={id:32,first_name:'Второй ученик'};
+  await partner(student2,'/start lead_101');
+  await partner(student2,'10 класс, ОГЭ, физика');
+  const lead2=get('SELECT * FROM leads WHERE tg=?',student2.id);
+  await admin({id:77},'/status '+lead2.id+' paid');
+  await admin({id:77},'/credit '+lead2.id+' 2000');
+  const lvl2=get('SELECT * FROM finance WHERE lead=? AND level=2',lead2.id);
+  assert.ok(lvl2,'начислен второй уровень');
+  assert.equal(lvl2.partner,100);
+  assert.equal(lvl2.amount,20);
+  // ── идемпотентность начисления ─────────────────────────────────────────────
+  await admin({id:77},'/credit '+lead2.id+' 500 dup1');
+  const countA=get('SELECT COUNT(*) c FROM finance WHERE lead=?',lead2.id).c;
+  await admin({id:77},'/credit '+lead2.id+' 500 dup1');
+  const countB=get('SELECT COUNT(*) c FROM finance WHERE lead=?',lead2.id).c;
+  assert.equal(countB,countA,'повтор с той же меткой урока не начисляет');
+  // ── выгрузка: полная → since не повторяет ─────────────────────────────────
+  const full=buildExport({db,mode:'full',now:new Date()});
+  assert.ok(full.rows>0 && full.csv.includes('участник'),'полная выгрузка не пустая');
+  markExported({db,batchId:full.batchId,file:full.fileName,now:new Date()});
+  const since=buildExport({db,mode:'since',sinceExportId:full.batchId,now:new Date()});
+  assert.equal(since.rows,0,'since не повторяет выгруженное');
+  console.log('Проверены регистрация по ссылке, реквизиты, второй уровень 5%, идемпотентность и выгрузка.');
 } else if (process.argv.includes('--owner-code')) {
   console.log(randomBytes(24).toString('hex'));
 } else {
@@ -384,6 +565,7 @@ if (process.argv.includes('--self-test')) {
     const profile=await api('admin','getChat',{chat_id:owner()}).catch(()=>null);
     if (profile) save('owner_username',profile.username||'');
   }
+  log.log({level:'info',scope:'startup',action:'bots_started',payload:'@'+a.username+' / @'+b.username});
   console.log('Боты запущены: @'+a.username+' и @'+b.username);
   await Promise.all([poll('partner',partner),poll('admin',admin)]);
 }
