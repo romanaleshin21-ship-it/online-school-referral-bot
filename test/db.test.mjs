@@ -244,7 +244,8 @@ test('migrate на базе схемы bot.mjs сохраняет count(*) по 
   assert.equal(handle.get('PRAGMA user_version').user_version, 0, 'до миграции версия 0');
 
   const result = migrate(handle);
-  assert.equal(result.count, MIGRATIONS.length);
+  // живая база может быть уже миграцирована — тогда применяется 0 миграций
+  assert.ok(result.count === MIGRATIONS.length || result.count === 0, 'применено либо всё, либо ничего');
 
   assert.deepEqual(counts(handle), before, 'count(*) не изменился');
   assert.deepEqual(

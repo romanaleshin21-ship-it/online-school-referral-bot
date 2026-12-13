@@ -61,7 +61,23 @@ function send(scope,id,message,rows=[],extra={}) {
   return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{}),...extra});
 }
 const htmlEscape = v => String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-const copyButtons = text => text.length<=250 ? [{text:'📋 Скопировать',copy_text:{text}}] : [];
+function presentationHtml(ownerName) {
+  const slides=presentation.slides.map(([title,body],i)=>'<section class="slide"><div class="num">'+(i+1)+' / '+presentation.slides.length+'</div><h2>'+htmlEscape(title)+'</h2><p>'+htmlEscape(body)+'</p></section>').join('');
+  return '<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>'+htmlEscape(presentation.title)+'</title>'+
+    '<style>body{margin:0;font:16px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e5edf7}'+
+    '.slide{min-height:100vh;display:flex;flex-direction:column;justify-content:center;padding:8vh 10vw;box-sizing:border-box;border-bottom:1px solid #1e293b}'+
+    '.num{color:#10b981;font-size:14px;letter-spacing:.1em;text-transform:uppercase}h2{font-size:34px;margin:.3em 0 .6em}p{font-size:20px;max-width:60ch;color:#cbd5e1}'+
+    '.handout{padding:6vh 10vw;background:#111827}.handout h2{color:#a855f7}</style></head><body>'+slides+
+    '<section class="slide handout"><h2>Чек-лист для родителей</h2><p>'+htmlEscape(presentation.handout)+'</p></section>'+
+    '<script>document.addEventListener("keydown",e=>{const s=[...document.querySelectorAll(".slide")];const i=s.findIndex(x=>x.getBoundingClientRect().top>-50);if(e.key==="ArrowRight"&&s[i+1])s[i+1].scrollIntoView({behavior:"smooth"});if(e.key==="ArrowLeft"&&s[i-1])s[i-1].scrollIntoView({behavior:"smooth"});});</script>'+
+    '</body></html>';
+}
+const copyButtons = (text,link) => {
+  const rows=[];
+  if (text.length<=250) rows.push({text:'📋 Скопировать текст',copy_text:{text}});
+  if (link && link.length<=250) rows.push({text:'🔗 Скопировать ссылку',copy_text:{text:link}});
+  return rows;
+};
 const owner = () => Number(setting('owner') || process.env.OWNER_TELEGRAM_ID || 0);
 async function notify(message) {
   if (owner()) await send('admin',owner(),message).catch(e=>{ log.log({level:'warn',scope:'admin',action:'notify_failed',error:e.message}); console.warn(e.message); });
@@ -91,9 +107,8 @@ function partnerMenu(s,p) {
   return s('Участник №'+p.id+'\nПриглашение для участников: '+link(p.id,'ref')+(leadLink(p)?'\nСсылка для учеников: '+leadLink(p):''),[
     [button('Финансы','money'),button('Ученики и участники','people')],
     [button('Профиль и реквизиты','profile'),button('Вопросы','questions')],
-    [button('Вопросы','questions'),button('Условия','terms')],
-    [button('Как привлекать учеников','guides'),button('Курсы','courses')],
-    [button('Родительские собрания','parents'),button('Преподаватели','teachers')],
+    [button('Условия','terms'),button('Курсы','courses')],
+    [button('Как привлекать учеников','guides'),button('Родительские собрания','parents')],
     [button('Готовые приглашения','invitations'),button('Преподаватели','teachers')]
   ]);
 }
@@ -113,6 +128,8 @@ async function partner(user,txt,cb) {
     if (p) return partnerMenu(s,p);
     const ref=/^ref_(\d+)$/.exec(start[1]||'');
     const inviter=ref&&person(Number(ref[1]));
+    if (ref && !inviter) return s('Ссылка приглашения устарела: такого участника больше нет. Зарегистрируйся без пригласившего — выбери «Пришёл сам».',[[button('Зарегистрироваться','join')]]);
+    if (ref) save('invite_ref:'+id,String(Number(ref[1])));
     if (inviter) {
       state('partner',id,'reg_phone:'+inviter.id);
       action(inviter.id,'Переход по ссылке');
@@ -139,7 +156,8 @@ async function partner(user,txt,cb) {
     const cancel=[[button('Отмена','cancel')]];
     // старт цепочки: пригласивший уже известен (из ссылки) или спрашиваем позже
     if (cb?.startsWith('join') || cb==='reg_start') {
-      const ref=cb.startsWith('join:')?Number(cb.split(':')[1])||null:null;
+      const remembered=Number(setting('invite_ref:'+id)||0)||null;
+      const ref=cb.startsWith('join:')?(Number(cb.split(':')[1])||null):remembered;
       state('partner',id,'reg_phone:'+(ref||0));
       return s('Пришли свой телефон для связи — например +7 999 123-45-67.',cancel);
     }
@@ -157,15 +175,19 @@ async function partner(user,txt,cb) {
       const [,inv,phone]=current.split(':');
       if (cb==='skip:card') { state('partner',id,'reg_bank:'+inv+':'+(phone||'')); return s('Карта пропущена. Напиши, на какой банк переводить — например Сбербанк.',cancel); }
       const card=cleanCard(txt||'');
-      if (!card) return s('Не понял номер карты. Пришли 16–19 цифр без пробелов.',[...cancel,[button('Пропустить','skip:card')]]);
+      if (!card) return s('Не понял номер карты. Пришли 16–19 цифр без пробелов.',[...cancel]);
       state('partner',id,'reg_bank:'+inv+':'+(phone||'')+':'+card);
       return s('Карта сохранена. Напиши, на какой банк переводить — например Сбербанк.',[...cancel,[button('Пропустить','skip:bank')]]);
     }
     if (current?.startsWith('reg_bank:')) {
       const [,inv,phone,card]=current.split(':');
-      if (cb==='skip:bank') { state('partner',id,'reg_ref:'+inv+':'+(phone||'')+':'+(card||'')); return s('Банк пропущен. Кто тебя пригласил? Введи номер участника или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]); }
+      if (cb==='skip:bank') {
+        state('partner',id,'reg_ref:'+inv+':'+(phone||'')+':'+(card||'')+':');
+        if (Number(inv)>0) return partner(user,'','ref:'+Number(inv));
+        return s('Банк пропущен. Кто тебя пригласил? Введи номер участника или выбери «Пришёл сам».',[[button('Пришёл сам','ref:none')],...cancel]);
+      }
       const bank=cleanBank(txt||'');
-      if (!bank) return s('Напиши название банка текстом — например Сбербанк или Т-Банк.',[...cancel,[button('Пропустить','skip:bank')]]);
+      if (!bank) return s('Напиши название банка текстом — например Сбербанк или Т-Банк.',[...cancel]);
       const nextRef=Number(inv)>0?String(Number(inv)):'';
       state('partner',id,'reg_ref:'+nextRef+':'+(phone||'')+':'+(card||'')+':'+bank);
       if (nextRef) return partner(user,'','ref:'+nextRef);  // пригласивший из ссылки — регистрируем сразу
@@ -218,18 +240,18 @@ async function partner(user,txt,cb) {
   }
   if (cb==='profile') return s('👤 Профиль участника №'+p.id+'\n\nИмя: '+p.name+'\nTelegram ID: '+p.tg+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nЭти данные видишь только ты и владелец проекта.',[
     [button('Изменить телефон','prof:phone'),button('Изменить карту','prof:card')],
-    [button('Изменить банк','prof:bank')],back
+    [button('Изменить банк','prof:bank'),button('Изменить имя','prof:name')],back
   ]);
-  if (/^prof:(phone|card|bank)$/.test(cb||'')) {
+  if (/^prof:(phone|card|bank|name)$/.test(cb||'')) {
     state('partner',id,'prof:'+cb.slice(5));
-    const hint={phone:'Телефон в формате +7 999 123-45-67',card:'Номер карты, 16–19 цифр',bank:'Название банка, например Сбербанк'}[cb.slice(5)];
+    const hint={phone:'Телефон в формате +7 999 123-45-67',card:'Номер карты, 16–19 цифр',bank:'Название банка, например Сбербанк',name:'Имя и фамилия — как показывать в списках'}[cb.slice(5)];
     return s('Пришли новое значение. '+hint,[[button('Отмена','cancel')]]);
   }
   if (current?.startsWith('prof:') && txt && !cb) {
     const field=current.split(':')[1];
-    const value=field==='phone'?cleanPhone(txt):field==='card'?cleanCard(txt):cleanBank(txt);
+    const value=field==='phone'?cleanPhone(txt):field==='card'?cleanCard(txt):field==='bank'?cleanBank(txt):(String(txt||'').trim().slice(0,80)||null);
     if (!value) { state('partner',id,''); return s('Не похоже на корректное значение — данные не изменены.',[[button('Профиль','profile')],back]); }
-    const column={phone:'phone',card:'payout_card',bank:'payout_bank'}[field];
+    const column={phone:'phone',card:'payout_card',bank:'payout_bank',name:'name'}[field];
     run('UPDATE people SET '+column+'=? WHERE id=?',value,p.id);
     state('partner',id,'');
     action(p.id,'Обновил '+field);
@@ -283,7 +305,7 @@ async function partner(user,txt,cb) {
     const invitation=invitations[index];
     if (invitation) {
       const body=invitation[1]+(invitation[2]===false||!leadLink(p)?'':'\n'+leadLink(p));
-      const copy=copyButtons(body);
+      const copy=copyButtons(body,leadLink(p));
       return send('partner',id,'📋 Шаблон: '+invitation[0]+'\n\n<code>'+htmlEscape(body)+'</code>\n\nНажми на текст, чтобы скопировать.',[
         ...(copy.length?[copy]:[]),
         [button('Все приглашения','invitations')],...back
@@ -296,9 +318,19 @@ async function partner(user,txt,cb) {
     back
   ]);
   if (cb==='pm:steps') return s('🎤 '+parentMeetings.title+' — инструкция\n\n'+parentMeetings.steps.map((t,i)=>(i+1)+'. '+t).join('\n\n')+'\n\nПравила\n'+parentMeetings.rules.map(r=>'• '+r).join('\n'),[[button('К презентации','pm:slides')],back]);
+  if (cb==='pm:file') {
+    try {
+      await sendDocument('partner',id,'roditelskoe-sobranie.html',presentationHtml(p.name),'Презентация для родительского собрания — открой в браузере, листай стрелками','text/html');
+      return s('Файл отправлен выше. Открой его в браузере (телефон или компьютер) и листай стрелками или свайпом.',[[button('К собраниям','parents')],back]);
+    } catch (error) {
+      log.log({level:'error',scope:'partner',tg:id,action:'presentation_file',error:error.message});
+      return s('Не удалось отправить файл: '+error.message,[[button('К собраниям','parents')],back]);
+    }
+  }
   if (cb==='pm:handout') return s('📋 '+presentation.handout,[[button('К презентации','pm:slides')],back]);
   if (cb==='pm:slides') return s('📊 '+presentation.title+'\n\nВыбери слайд:',[
-    ...presentation.slides.map(([title],i)=>[button((i+1)+'. '+title.replace(/^Слайд \d+\. /,''),'pm:slide:'+i)]),back
+    ...presentation.slides.map(([title],i)=>[button((i+1)+'. '+title.replace(/^Слайд \d+\. /,''),'pm:slide:'+i)]),
+    [button('📥 Скачать презентацию файлом','pm:file')],back
   ]);
   if (/^pm:slide:\d+$/.test(cb||'')) {
     const [title,body]=presentation.slides[Number(cb.slice(9))]||[];
@@ -320,7 +352,7 @@ async function partner(user,txt,cb) {
   }
   return partnerMenu(s,p);
 }
-const adminNav=[[button('Участники','list'),button('Заявки','leads')],[button('Вопросы','openq'),button('Выплаты','payments')],[button('Выгрузка в Excel','export'),button('Управление','help')]];
+const adminNav=[[button('Участники','list'),button('Заявки','leads')],[button('Начисления','accruals'),button('Выплаты','payments')],[button('Вопросы','openq'),button('Выгрузка в Excel','export')],[button('Управление','help')]];
 async function admin(user,txt,cb) {
   const id=user.id,s=(t,r=adminNav)=>send('admin',id,t,r);
   if (!owner() && txt.startsWith('/claim ')) {
@@ -363,7 +395,11 @@ async function admin(user,txt,cb) {
     return s('Сообщение доставлено.');
   }
   if (cb==='openq'||command==='questions') return s(limits(all('SELECT * FROM questions WHERE answer IS NULL AND id>? ORDER BY id LIMIT 10',Number(arg)||0).map(x=>'№'+x.id+' · от №'+x.partner+' · '+x.body.slice(0,220)+'\n/reply '+x.id+' текст')));
-  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.*,l.partner FROM finance f JOIN leads l ON l.id=f.lead WHERE f.amount>f.paid_amount AND f.lead>? ORDER BY f.lead LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · участник №'+x.partner+' · к выплате '+(x.amount-x.paid_amount)+' ₽')));
+  if (cb==='accruals'||command==='accruals') {
+    const rows=all('SELECT f.lead, f.partner, f.level, f.amount, f.paid_amount FROM finance f WHERE f.id>? ORDER BY f.id DESC LIMIT 25',Number(arg)||0);
+    return s('Начисления (последние 25)\n'+limits(rows.map(x=>'Заявка №'+x.lead+' · уровень '+x.level+' · участник №'+x.partner+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽')));
+  }
+  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.lead, f.partner AS payee, f.level, f.amount, f.paid_amount FROM finance f WHERE f.amount>f.paid_amount AND f.lead>? ORDER BY f.lead, f.level LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · участник №'+x.payee+(x.level===2?' (5% второго уровня)':'')+' · к выплате '+(x.amount-x.paid_amount)+' ₽')));
   if (cb==='export'||command==='export') {
     return s('📤 Выгрузка выплат в Excel (CSV, открывается двойным кликом)\n\nВыбери период:',[
       [button('Полная','exp:full'),button('За этот месяц','exp:month')],
@@ -376,11 +412,12 @@ async function admin(user,txt,cb) {
     const asCsv=cb.startsWith('exp:csv:');
     const mode=cb.slice(asCsv?8:4);
     try {
-      const lastId=mode==='since'?Number(setting('last_export_batch')||0):null;
+      const lastId=mode==='since'?(Number(setting('last_export_batch')||0)||null):null;
       const result=buildExport({db,mode,sinceExportId:lastId,now:new Date()});
       if (!result.rows) return s('За выбранный период строк нет.',[[button('Выгрузка','export')],...adminNav]);
       const fileName=asCsv?result.fileName:result.fileName.replace(/\.csv$/,'.xlsx');
-      const rawRows=csvToRows(result.csv).map(r=>r.map(v=>v.startsWith("'")?v.slice(1):v));
+      const toNumber = (v,i) => (/^\d{1,9}$/.test(v) && [0,6,7,8,9].includes(i)) ? Number(v) : v;
+      const rawRows=csvToRows(result.csv).map(r=>r.map((v,i)=>toNumber(v.startsWith("'")?v.slice(1):v,i)));
       const payload=asCsv?result.csv:buildXlsx({rows:rawRows});
       await sendDocument('admin',id,fileName,payload,'Выгрузка: '+mode+' · строк: '+result.rows,asCsv?'text/csv':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       markExported({db,batchId:result.batchId,file:result.fileName,now:new Date()});
@@ -412,7 +449,7 @@ async function admin(user,txt,cb) {
     if (!input) return s('Формат: /credit номер_заявки стоимость_урока [метка_урока]\nПример: /credit 1 2000 u12\nМетка защищает от повторного начисления за тот же урок.');
     const x=get('SELECT * FROM leads WHERE id=?',Number(input[1]));
     if (x?.status!=='оплачена') return s('Сначала отметь оплату курса командой /status номер paid.');
-    const tag=input[3]||('auto-'+String(Date.now()).slice(-6));
+    const tag=input[3]||('auto-'+(get('SELECT COUNT(*) c FROM finance WHERE lead=?',x.id).c+1)+'-'+String(Date.now()).slice(-6));
     const result=accrueLesson({db,leadId:x.id,lessonCostRub:Number(input[2]),eventKey:'lesson:'+x.id+':'+tag,now:new Date()});
     if (!result.ok) return s('Не начислено: '+(result.error||'ошибка расчёта'));
     if (result.alreadyExists) return s('Этот урок уже учтён (метка '+tag+'). Повторно не начисляю.');
