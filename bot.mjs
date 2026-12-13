@@ -219,7 +219,7 @@ async function partner(user,txt,cb) {
       state('partner',id,'');
       if (result.changes) {
         action(newPartner.id,'Регистрация');
-        await notify('Новый участник №'+newPartner.id+' — '+newPartner.name+'\n'+(ref?'Пригласил №'+ref:'Пришёл самостоятельно')+'\nТелефон: '+(phone||'—')+'\nКарта: '+(card||'—')+'\nБанк: '+(bank||'—'));
+        await notify('Новый участник №'+newPartner.id+' — '+newPartner.name+'\n'+(ref?'Пригласил №'+ref:'Пришёл самостоятельно')+'\nТелефон: '+(phone?phone.replace(/\d(?=\d{2})/g,'*'):'—')+'\nКарта: '+(card?card.replace(/\d(?=\d{4})/g,'*'):'—')+'\nБанк: '+(bank||'—')+'\nПолные реквизиты — в карточке участника.');
       }
       const human=(phone||card||bank)?'Данные для выплат сохранены. ':'';
       await s(human+'Готово! Твой номер — №'+newPartner.id+'.');
