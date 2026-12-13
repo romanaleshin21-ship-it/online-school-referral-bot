@@ -181,7 +181,7 @@ test('самопривязка people.ref = self не даёт начислен�
   assert.equal(financeRows(db), 1);
 });
 
-test('цикл A→B→A: начисляются только два уровня', () => {
+test('цикл A→B→A: второй уровень не начисляется', () => {
   const db = openDb();
   addPerson(db, { id: 8, name: 'A' });
   addPerson(db, { id: 9, name: 'B' });
@@ -191,11 +191,9 @@ test('цикл A→B→A: начисляются только два уровн�
 
   const result = accrueLesson({ db, leadId: 800, lessonCostRub: 2000, eventKey: 'lesson:800:1' });
   assert.equal(result.level1.partner, 9);
-  assert.equal(result.level2.partner, 8);
-  assert.equal(result.level2.amount, 20);
-  assert.equal(financeRows(db), 2, 'третьего начисления A нет');
-  // A получил только 5 % второго уровня — 20 ₽, а не ещё раз 20 % уровня 1.
-  assert.equal(financeSummary({ db, partnerId: 8 }).accrued, 20);
+  assert.equal(result.level2, null, 'цикл A→B→A: 5 % не начисляется (CONTRACTS §2)');
+  assert.equal(financeRows(db), 1, 'только начисление уровня 1');
+  assert.equal(financeSummary({ db, partnerId: 8 }).accrued, 0);
   assert.equal(financeSummary({ db, partnerId: 9 }).accrued, 400);
 });
 

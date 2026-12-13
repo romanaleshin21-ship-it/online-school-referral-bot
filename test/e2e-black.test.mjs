@@ -20,7 +20,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { openDb, migrate, maskPhone, maskRequisites } from '../lib/db.mjs';
-import { accrueLesson, payoutLead, financeSummary } from '../lib/finance.mjs';
+import { accrueLesson, payoutLead, financeSummary, referralTree } from '../lib/finance.mjs';
 import { buildExport, markExported, COLUMNS } from '../lib/export.mjs';
 import {
   freshDb,
@@ -47,10 +47,18 @@ function twoLevels() {
 }
 
 /** Участник 100 с реквизитами, заявка 1, урок 2 000 ₽, выплата. */
-function exportFixture({ phone = '+7 999 123-45-67', payout = '4276 1234 5678 9012' } = {}) {
+function exportFixture({
+  phone = '+7 999 123-45-67',
+  payout = null,
+  payoutCard = '4276 1234 5678 9012',
+  payoutBank = 'Сбербанк',
+} = {}) {
   const h = freshDb();
-  addPerson(h, { id: 99, name: 'Вера', phone: '+7 999 111-22-33', payout: '4276 1111 2222 3333' });
-  addPerson(h, { id: 100, name: 'Анна', ref: 99, phone, payout });
+  addPerson(h, {
+    id: 99, name: 'Вера', phone: '+7 999 111-22-33',
+    payout: null, payoutCard: '4276 1111 2222 3333', payoutBank: 'Тинькофф',
+  });
+  addPerson(h, { id: 100, name: 'Анна', ref: 99, phone, payout, payoutCard, payoutBank });
   addLead(h, { id: 1, partner: 100, name: 'Ученик', createdAt: '2026-12-02T09:00:00.000Z' });
   accrueLesson({ db: h.db, leadId: 1, lessonCostRub: 2000, eventKey: 'lesson:1:a', now: '2026-12-02T09:30:00Z' });
   payoutLead({ db: h.db, leadId: 1, now: '2026-12-02T10:05:00Z' });
@@ -237,14 +245,15 @@ test('идемпотентность: частичный повтор досчи
   assert.equal(first.level1.amount, 400);
   assert.equal(first.level2, null, 'без people.ref второго уровня нет');
 
-  h.run('UPDATE people SET ref = 99 WHERE id = 100');
   addPerson(h, { id: 99, name: 'Вера' });
+  h.run('UPDATE people SET ref = 99 WHERE id = 100');
 
   const second = accrueLesson({ db: h.db, leadId: 1, lessonCostRub: 2000, eventKey: 'lesson:1:late' });
+  assert.equal(second.alreadyExists, true, 'повтор распознан как повтор');
   assert.equal(second.level2.amount, 20, 'досчитаны только 5 %');
-  assert.equal(second.total, 20, 'первый уровень повторно не начисляется');
-  assert.equal(h.get('SELECT SUM(amount) AS n FROM finance WHERE level = 1').n, 400);
+  assert.equal(h.get('SELECT SUM(amount) AS n FROM finance WHERE level = 1').n, 400, 'первый уровень повторно не начислен');
   assert.equal(h.get('SELECT SUM(amount) AS n FROM finance WHERE level = 2').n, 20);
+  assert.equal(h.get('SELECT COUNT(*) AS n FROM finance').n, 2);
 });
 
 test('идемпотентность: разные eventKey дают отдельные начисления (2 урока → 800 ₽ и 40 ₽)', () => {
@@ -301,6 +310,19 @@ test('без пригласившего второй уровень не нач�
   assert.equal(result.level1.amount, 400);
   assert.equal(result.level2, null);
   assert.equal(h.get('SELECT COUNT(*) AS n FROM finance').n, 1);
+});
+
+test('дерево приглашений: видны два уровня, третий не показывается', () => {
+  const h = freshDb();
+  addPerson(h, { id: 100, name: 'A' });
+  addPerson(h, { id: 101, name: 'B', ref: 100 });
+  addPerson(h, { id: 102, name: 'C', ref: 101 });
+  addPerson(h, { id: 103, name: 'D', ref: 102 });
+
+  const tree = referralTree({ db: h.db, partnerId: 100 });
+  assert.deepEqual(tree.level1.map(person => person.id), [101], 'первый уровень — кого пригласил я');
+  assert.deepEqual(tree.level2.map(person => [person.id, person.via]), [[102, 101]], 'второй уровень — кого пригласили они');
+  assert.equal(JSON.stringify(tree).includes('103'), false, 'третий уровень не отдаётся');
 });
 
 /* ------------------------------------------------------------------ */
@@ -375,9 +397,22 @@ test('выгрузка: телефон и реквизиты замаскиро�
     "'+7 999 ***-**-67",
     'маска телефона: видны первые 4 и последние 2 цифры, апостроф — защита от формулы',
   );
-  assert.equal(cell(owner, header, 'реквизиты'), '4276 **** **** 9012');
+  const requisites = cell(owner, header, 'реквизиты');
+  assert.equal(requisites.startsWith('4276 **** **** 9012'), true, 'номер карты замаскирован');
+  assert.equal(requisites.includes('Сбербанк'), true, 'банк указан рядом с картой');
   assert.equal(csv.includes('+7 999 123-45-67'), false, 'полного телефона в файле нет');
   assert.equal(csv.includes('4276 1234 5678 9012'), false, 'полных реквизитов в файле нет');
+  assert.equal(csv.includes('4276123456789012'), false, 'слитных цифр карты в файле нет');
+});
+
+test('выгрузка: реквизиты из старой колонки payout тоже маскируются', () => {
+  const h = exportFixture({ payoutCard: null, payoutBank: null, payout: '4276 1234 5678 9012' });
+  const { csv } = buildExport({ db: h, mode: 'full', now: fullExportNow });
+  const rows = parseCsv(csv);
+  const owner = rows.find(row => cell(row, rows[0], 'участник') === '100');
+
+  assert.equal(cell(owner, rows[0], 'реквизиты'), '4276 **** **** 9012', 'легаси-поле payout маскируется');
+  assert.equal(csv.includes('4276 1234 5678 9012'), false);
 });
 
 test('маскирование: публичные maskPhone/maskRequisites дают маску из контракта', () => {
@@ -418,6 +453,19 @@ test('выгрузка за месяц: заявки без дат исключ�
   assert.equal(result.rows, 0, 'в месячную выгрузку записи без даты не попадают');
 });
 
+test('полная выгрузка включает заявки без даты — дата выплаты пустая', () => {
+  const h = freshDb();
+  addPerson(h, { id: 100, name: 'Анна' });
+  addLead(h, { id: 51, partner: 100, name: 'Без даты', createdAt: null });
+  addAccrual(h, { lead: 51, partner: 100, amount: 400, paid: 0, paidAmount: 0 });
+
+  const result = buildExport({ db: h, mode: 'full', now: new Date('2026-12-14T12:00:00Z') });
+  const rows = parseCsv(result.csv);
+  assert.equal(result.rows, 1, 'полная выгрузка берёт всё');
+  assert.equal(cell(rows[1], rows[0], 'дата_выплаты'), '', 'у заявки без даты колонка пустая');
+  assert.equal(cell(rows[1], rows[0], 'начислено20'), '400');
+});
+
 test('выгрузка «с последней»: после полной выгрузки повторный since пуст', () => {
   const h = exportFixture();
   const full = buildExport({ db: h, mode: 'full', now: fullExportNow });
@@ -448,8 +496,8 @@ test('выгрузка «с последней»: без markExported курсо
   const h = exportFixture();
   const accrual = buildExport({ db: h, mode: 'since', now: new Date('2026-12-03T12:00:00Z') });
   const again = buildExport({ db: h, mode: 'since', now: new Date('2026-12-03T12:01:00Z') });
-  assert.equal(accrual.rows, 1);
-  assert.equal(again.rows, 1, 'сформированная, но не отправленная выгрузка курсором не становится');
+  assert.equal(accrual.rows, 2, 'без курсора в since попадают оба получателя — 20 % и 5 %');
+  assert.equal(again.rows, 2, 'сформированная, но не отправленная выгрузка курсором не становится');
 
   markExported({ db: h, batchId: accrual.batchId, file: accrual.fileName, now: new Date('2026-12-03T12:02:00Z') });
   const after = buildExport({ db: h, mode: 'since', now: new Date('2026-12-03T12:03:00Z') });
@@ -471,21 +519,24 @@ test('выгрузка «с последней»: доплата по уже в�
   const full = buildExport({ db: h, mode: 'full', now: fullExportNow });
   markExported({ db: h, batchId: full.batchId, file: full.fileName, now: fullExportNow });
 
-  // Новый урок 1 000 ₽ → 200 ₽ комиссии и выплата 200 ₽ по той же заявке.
-  addAccrual(h, {
-    lead: 1, partner: 100, amount: 200, level: 1, paid: 1, paidAmount: 200,
-    createdAt: '2026-12-11T09:10:00.000Z', paidAt: '2026-12-11T10:00:00.000Z',
-  });
-  addPayout(h, { lead: 1, partner: 100, amount: 200, paidAt: '2026-12-11T10:00:00.000Z' });
+  // Второй урок той же заявки: 1 000 ₽ → 200 ₽ владельцу и 10 ₽ пригласившему.
+  accrueLesson({ db: h.db, leadId: 1, lessonCostRub: 1000, eventKey: 'lesson:1:second', now: '2026-12-11T09:10:00Z' });
+  payoutLead({ db: h.db, leadId: 1, now: '2026-12-11T10:00:00Z' });
 
   const since = buildExport({ db: h, mode: 'since', now: new Date('2026-12-12T10:00:00Z') });
   const rows = parseCsv(since.csv);
+  const owner = rows.find(row => cell(row, rows[0], 'участник') === '100');
 
-  assert.equal(since.rows, 1, 'новая выплата должна попасть в инкремент');
+  assert.equal(since.rows, 2, 'в инкремент попадают оба получателя второй выплаты');
   assert.equal(
-    cell(rows[1], rows[0], 'выплачено'),
+    cell(owner, rows[0], 'выплачено'),
     '200',
     'в инкрементальной выгрузке — только новая выплата 200 ₽, а не 600 ₽ с уже выгруженными 400 ₽',
+  );
+  assert.equal(
+    cell(owner, rows[0], 'начислено20'),
+    '200',
+    'начисление в инкременте тоже должно быть дельтой 200 ₽, а не кумулятивными 600 ₽',
   );
 });
 
@@ -613,7 +664,11 @@ test('миграция: старая база с finance.lead PRIMARY KEY пер
   assert.deepEqual(rows.map(row => Number(row.partner)), [100, 100, 101], 'partner подставлен из leads');
   assert.deepEqual(rows.map(row => Number(row.level)), [1, 1, 1]);
   assert.deepEqual(rows.map(row => Number(row.paid_amount)), [0, 600, 200], 'paid_amount догнан для старых выплат');
-  assert.equal(rows.every(row => typeof row.operation_key === 'string' && row.operation_key.length > 0), true, 'у легаси-строк есть operation_key');
+  assert.equal(
+    rows.every(row => row.operation_key === null || String(row.operation_key).length > 0),
+    true,
+    'у легаси-строк operation_key либо пуст (NULL допускает частичный уникальный индекс), либо заполнен',
+  );
   assert.equal(h.get('PRAGMA integrity_check').integrity_check, 'ok');
 
   h.close();

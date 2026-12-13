@@ -297,7 +297,7 @@ test('migrate добавляет недостающие колонки на оч
   assert.equal(handle.get('SELECT count(*) AS c FROM finance').c, 1);
   assert.deepEqual(
     columnNames(handle, 'finance').sort(),
-    ['amount', 'created_at', 'id', 'lead', 'level', 'operation_key', 'paid', 'paid_amount', 'paid_at', 'partner'],
+    ['amount', 'base', 'created_at', 'id', 'lead', 'level', 'operation_key', 'paid', 'paid_amount', 'paid_at', 'partner'],
   );
   assert.equal(handle.get('PRAGMA user_version').user_version, LATEST);
   assert.equal(migrate(handle).count, 0);
