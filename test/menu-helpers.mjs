@@ -53,7 +53,13 @@ export async function openMenuSession() {
     fs.writeFileSync(probePath, probe);
 
     // Копия лежит в tmp, а импорты в bot.mjs относительные — подкладываем симлинки.
-    fs.symlinkSync(path.join(PROJECT_ROOT, 'content.mjs'), path.join(dir, 'content.mjs'));
+    // Любые локальные модули проекта (content.mjs, content-faq.mjs, lib/) — симлинками,
+    // чтобы новые файлы не ломали харнесс.
+    for (const entry of fs.readdirSync(PROJECT_ROOT)) {
+      if (/^(content[\w-]*\.mjs)$/.test(entry)) {
+        fs.symlinkSync(path.join(PROJECT_ROOT, entry), path.join(dir, entry));
+      }
+    }
     fs.symlinkSync(path.join(PROJECT_ROOT, 'lib'), path.join(dir, 'lib'), 'dir');
 
     // BOT_DB важнее argv: гарантируем in-memory базу, живую data.sqlite не трогаем.

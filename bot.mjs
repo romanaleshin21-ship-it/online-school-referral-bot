@@ -308,15 +308,14 @@ async function partner(user,txt,cb) {
   }
   if (cb==='week1') return s('📅 План первой недели\n\n'+checklist.map(x=>'День '+x.day+' — '+x.task+'\nИтог: '+x.result).join('\n\n'),[[button('8 способов','guides')],back]);
   if (cb==='scripts_lib') return s('✍️ Скрипты первого контакта\n\nВыбери, куда писать:',[
-    ...scripts.map(([where],i)=>[button(where.slice(0,60),'script:'+i)]),back
+    ...scripts.map((item,i)=>[button(String(item.title||item.audience).slice(0,60),'script:'+i)]),back
   ]);
   if (/^script:\d+$/.test(cb||'')) {
-    const item=scripts[Number(cb.slice(7))]||[];
-    if (!item.length) return s('Скрипт не найден.',[[button('К скриптам','scripts_lib')],back]);
-    const body=Array.isArray(item[1])?item[1].join('\n'):String(item[1]);
+    const item=scripts[Number(cb.slice(7))];
+    if (!item) return s('Скрипт не найден.',[[button('К скриптам','scripts_lib')],back]);
     const url=leadLink(p)||'';
-    const text=body.replace(/\{link\}/g,url).replace(/\{name\}/g,p.name);
-    return send('partner',id,'✍️ '+item[0]+'\n\n<code>'+htmlEscape(text)+'</code>\n\nНажми на текст или кнопку ниже, чтобы скопировать.',[
+    const text=String(item.text||'').replace(/\{link\}/g,url).replace(/\{name\}/g,p.name);
+    return send('partner',id,'✍️ '+(item.title||item.audience)+'\n\n<code>'+htmlEscape(text)+'</code>\n\nНажми на текст или кнопку ниже, чтобы скопировать.',[
       ...(copyButtons(text)||[]),
       [button('К скриптам','scripts_lib')],back
     ],{parse_mode:'HTML'});
@@ -759,6 +758,22 @@ if (process.argv.includes('--self-test')) {
   await admin({id:77},'','perpartner');
   assert.ok(/Итоги по людям|Начислений пока нет/.test(sent.at(-1).text),'раздел «Итоги по людям» отвечает');
   console.log('Проверены орг-разделы админки (структура, итоги по людям).');
+  // ── новые материалы: FAQ, план недели, скрипты, визитки ────────────────────
+  await partner({id:11},'','faq');
+  assert.ok(sent.at(-1).text.includes('Частые вопросы'),'раздел FAQ открывается');
+  await partner({id:11},'','faq:0');
+  assert.ok(sent.at(-1).text.length>40,'ответ на первый вопрос непустой');
+  await partner({id:11},'','week1');
+  assert.ok(sent.at(-1).text.includes('День 1'),'план первой недели отдаётся');
+  await partner({id:11},'','scripts_lib');
+  assert.ok(sent.at(-1).text.includes('Скрипты первого контакта'),'список скриптов открывается');
+  await partner({id:11},'','script:0');
+  assert.ok(sent.at(-1).text.length>60,'скрипт отдаётся целиком');
+  await partner({id:11},'','cards');
+  assert.ok(sent.at(-1).text.includes('Визитки для 4 аудиторий'),'визитки открываются');
+  await partner({id:11},'','card:parent');
+  assert.ok(sent.at(-1).text.length>80,'визитка для родителя непустая');
+  console.log('Проверены новые материалы: FAQ, план недели, скрипты, визитки.');
 } else if (process.argv.includes('--owner-code')) {
   console.log(randomBytes(24).toString('hex'));
 } else {

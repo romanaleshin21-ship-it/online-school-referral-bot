@@ -28,10 +28,10 @@ import { openMenuSession } from './menu-helpers.mjs';
 const HUBS = [
   { cb: 'hub_money', label: '💰 Финансы', children: ['money', 'payouts_history'] },
   { cb: 'hub_people', label: '👥 Ученики и команда', children: ['students', 'refs', 'structure_my'] },
-  { cb: 'hub_invite', label: '🔗 Пригласить', children: ['mylink', 'myref', 'invitations'] },
-  { cb: 'hub_learn', label: '📚 Обучение и материалы', children: ['guides', 'objections', 'courses', 'parents', 'teachers'] },
+  { cb: 'hub_invite', label: '🔗 Пригласить', children: ['mylink', 'myref', 'invitations', 'cards'] },
+  { cb: 'hub_learn', label: '📚 Обучение и материалы', children: ['guides', 'objections', 'week1', 'scripts_lib', 'courses', 'parents', 'teachers'] },
   { cb: 'hub_profile', label: '👤 Профиль', children: ['profile'] },
-  { cb: 'hub_help', label: '❓ Помощь и условия', children: ['questions', 'terms'] },
+  { cb: 'hub_help', label: '❓ Помощь и условия', children: ['questions', 'terms', 'faq'] },
 ];
 
 const HUB_CBS = HUBS.map(hub => hub.cb);
