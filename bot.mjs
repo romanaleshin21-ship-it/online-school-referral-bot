@@ -158,7 +158,11 @@ async function partner(user,txt,cb) {
     if (start[1] && /^lead_/.test(start[1]) && !lead) return s('Ссылка на заявку повреждена — в ней нет номера участника. Попросите прислать ссылку заново или зарегистрируйтесь сами.',[[button('Зарегистрироваться','join')]]);
     if (lead && person(Number(lead[1]))) {
       if (p?.id===Number(lead[1])) return s('Это твоя ссылка для учеников.',[back]);
-      if (get('SELECT id FROM leads WHERE tg=?',id)) return s('Ваша заявка уже зарегистрирована.');
+      if (get('SELECT id FROM leads WHERE tg=?',id)) {
+        const l=get('SELECT id,status FROM leads WHERE tg=? ORDER BY id DESC LIMIT 1',id);
+        return s('Ваша заявка №'+l.id+' уже зарегистрирована — статус: '+l.status+'.\n\nКоординатор свяжется с вами в Telegram в течение рабочего дня.',
+          [[button('Узнать статус','lead_status'),button('Задать вопрос','ask')]]);
+      }
       state('partner',id,'lead:'+lead[1]);
       return s('Оставьте заявку на подбор репетитора: напишите класс, экзамен, предмет и удобное время. Отправляя сообщение, вы соглашаетесь передать эти данные координатору EDUCATION TRAFFIC, чтобы он связался с вами в Telegram, уточнил цену и помог записаться на бесплатный пробный урок.',[[button('Отмена','cancel')]]);
     }
@@ -228,7 +232,7 @@ async function partner(user,txt,cb) {
       const [,inv,phone]=current.split(':');
       if (cb==='skip:card') { state('partner',id,'reg_bank:'+inv+':'+(phone||'')); return s('Карта пропущена. Напиши, на какой банк переводить — например Сбербанк.',cancel); }
       const card=cleanCard(txt||'');
-      if (!card) return s('Не понял номер карты. Пришли 16–19 цифр без пробелов.',[...cancel]);
+      if (!card) return s('Не понял номер карты. Пришли 16–19 цифр без пробелов. Можно пропустить и указать позже в «Профиле».',[...cancel,[button('Пропустить','skip:card')]]);
       state('partner',id,'reg_bank:'+inv+':'+(phone||'')+':'+card);
       return s('Карта сохранена. Напиши, на какой банк переводить — например Сбербанк.',[...cancel,[button('Пропустить','skip:bank')]]);
     }
@@ -270,6 +274,8 @@ async function partner(user,txt,cb) {
       await partnerMenu(s,newPartner);
       return partnerMenu(s,newPartner);
     }
+    const leadNow=get('SELECT id,status FROM leads WHERE tg=? ORDER BY id DESC LIMIT 1',id);
+    if (leadNow) return s('По вашему Telegram есть заявка №'+leadNow.id+' — статус: '+leadNow.status+'.\n\nЗадать вопрос или узнать статус можно здесь.',[[button('Узнать статус','lead_status'),button('Задать вопрос','ask')]]);
     return s('Сначала зарегистрируйся.',[[button('Зарегистрироваться','join')]]);
   }
   if (current==='question' && txt && !cb && !txt.startsWith('/')) {
@@ -412,11 +418,24 @@ async function partner(user,txt,cb) {
   if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('План первой недели','week1'),button('Скрипты первого контакта','scripts_lib')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
   if (cb==='hub_profile') return s('👤 Профиль\n\nДанные для связи и выплат видишь только ты и владелец.',[[button('Мои данные и реквизиты','profile')],back]);
   if (cb==='hub_help') return s('❓ Помощь и условия\n\nВопросы владельцу, условия программы и частые вопросы по деньгам.',[[button('Задать вопрос','questions'),button('Условия программы','terms')],[button('Частые вопросы','faq')],back]);
-  if (cb==='terms') {
+  if (cb==='terms' || /^terms:\d+$/.test(cb||'')) {
     const stored=(setting('terms')||'').trim();
     // Устаревший текст в базе (например, старый потолок второго уровня) не должен вводить в заблуждение.
     const stale=/второй уровень/i.test(stored) && !/5 % от его комиссии|5% от его комиссии/i.test(stored);
-    return s(stale||!stored?programTerms:stored,[back]);
+    // Условия длинные (~3000 знаков) — режем на страницы по ~1400 знаков по границе строки.
+    const parts=(stale||!stored?programTerms:stored).split('\n');
+    const pages=[]; let acc='';
+    for (const line of parts) {
+      if ((acc+line).length>1400 && acc) { pages.push(acc.trim()); acc=''; }
+      acc+=line+'\n';
+    }
+    if (acc.trim()) pages.push(acc.trim());
+    const page=Math.max(0,Number((/^terms:(\d+)$/.exec(cb||'')||[])[1]||0));
+    const nav=[];
+    if (page>0) nav.push(button('← Назад','terms:'+(page-1)));
+    if (page+1<pages.length) nav.push(button('Дальше →','terms:'+(page+1)));
+    const head=pages.length>1?'Условия программы · '+(page+1)+' из '+pages.length+'\n\n':'';
+    return s(head+(pages[page]||''),[...(nav.length?[nav]:[]),back]);
   }
   if (cb==='guides' || /^gp:\d+$/.test(cb||'')) {
     const page=cb==='guides'?0:Number(cb.slice(3));
@@ -746,7 +765,9 @@ if (process.argv.includes('--self-test')) {
   await partner({id:11},'','questions');
   assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url,'https://t.me/example_owner');
   await partner({id:11},'','terms');
-  assert.equal(sent.at(-1).text,programTerms);
+  // условия режутся на страницы: первая страница — начало programTerms без заголовка-счётчика
+  assert.ok(sent.at(-1).text.includes(programTerms.slice(0,200)), 'первая страница условий — начало текста');
+  assert.ok(sent.at(-1).reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='terms:1'), 'есть кнопка «Дальше»');
   await partner({id:11},'','guides');
   const guideButtons=sent.at(-1).reply_markup.inline_keyboard.flat();
   assert.deepEqual(guideButtons.filter(x=>x.callback_data?.startsWith('g:')).map(x=>x.callback_data),

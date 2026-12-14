@@ -92,9 +92,8 @@ export async function openMenuSession() {
     const user = { id: 900900, first_name: 'Тест Меню' };
     bot.run('INSERT INTO people(id,tg,name) VALUES(?,?,?)', 900, user.id, user.first_name);
 
-    async function dispatch(cb, txt) {
-      sent.length = 0;
-      await bot.partner(user, txt, cb);
+    /** Последнее отправленное сообщение → страница в терминах харнесса. */
+    function page() {
       const last = sent.at(-1) || null;
       const markup = last?.reply_markup?.inline_keyboard || [];
       const buttons = markup.flat();
@@ -108,12 +107,43 @@ export async function openMenuSession() {
       };
     }
 
+    /**
+     * Вызвать обработчик бота от имени произвольного пользователя и вернуть страницу.
+     * handler — одна из функций bot.mjs: partner(user, txt, cb) или admin(user, txt, cb).
+     */
+    async function call(handler, actor, cb, txt) {
+      sent.length = 0;
+      await handler(actor, txt, cb);
+      return page();
+    }
+
+    /** Набор методов «нажать/написать» для конкретного пользователя-актора. */
+    function forActor(actor) {
+      return {
+        actor,
+        /** Нажать inline-кнопку с данным callback_data. */
+        press: cb => call(bot.partner, actor, cb, ''),
+        /** Отправить текстовое сообщение (например, /start). */
+        say: txt => call(bot.partner, actor, '', txt),
+      };
+    }
+
     return {
       user,
-      /** Нажать inline-кнопку с данным callback_data. */
-      press: cb => dispatch(cb, ''),
-      /** Отправить текстовое сообщение (например, /start). */
-      say: txt => dispatch(undefined, txt),
+      /** Нажать inline-кнопку с данным callback_data (от имени user). */
+      press: cb => forActor(user).press(cb),
+      /** Отправить текстовое сообщение (например, /start) от имени user. */
+      say: txt => forActor(user).say(txt),
+      /** Тот же интерфейс press/say, но от имени другого пользователя. */
+      as: actor => forActor(actor),
+      /** Написать/нажать в АДМИН-боте от имени actor (владелец задаётся сидом settings.owner). */
+      admin: (actor, txt = '', cb = undefined) => call(bot.admin, actor, cb, txt),
+      /** Нажать inline-кнопку админ-бота. */
+      adminPress: (actor, cb) => call(bot.admin, actor, cb, ''),
+      /** Прямой SQL к in-memory базе — только для фикстур и проверок состояния, не для тестов логики. */
+      run: bot.run,
+      get: bot.get,
+      all: (sql, ...args) => bot.db.prepare(sql).all(...args),
       /** Досеять участника прямым SQL — фикстура, а не проверка логики. */
       seedPerson({ id, tg, name } = {}) {
         bot.run('INSERT INTO people(id,tg,name) VALUES(?,?,?)', id, tg, name);
