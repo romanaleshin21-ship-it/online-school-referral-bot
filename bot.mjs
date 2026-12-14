@@ -69,7 +69,14 @@ async function sendDocument(scope,chatId,fileName,content,caption='',mime='text/
 }
 const back = [button('← Назад','menu')];
 function send(scope,id,message,rows=[],extra={}) {
-  return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{}),...extra});
+  // Страховка: Telegram отвечает 400 «expected an Array of InlineKeyboardButton»,
+  // если строка клавиатуры оказалась объектом. Чиним на лету и пишем в лог.
+  const safeRows = rows.map(row => {
+    if (Array.isArray(row)) return row.filter(Boolean);
+    log.log({ level: 'warn', scope, action: 'keyboard_row_wrapped', row: typeof row });
+    return [row].filter(Boolean);
+  });
+  return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(safeRows.length?{reply_markup:{inline_keyboard:safeRows}}:{}),...extra});
 }
 async function notifyParticipant(tg,message) {
   try { await api('partner','sendMessage',{chat_id:tg,text:String(message).slice(0,900)}); }
