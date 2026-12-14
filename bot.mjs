@@ -57,7 +57,7 @@ async function sendDocument(scope,chatId,fileName,content,caption='',mime='text/
   if (!data.ok) { log.log({level:'error',scope,action:'sendDocument',error:'Telegram '+data.error_code+' '+(data.description||'')}); throw Error('sendDocument — Telegram '+data.error_code); }
   return data.result;
 }
-const back = [button('Главное меню','menu')];
+const back = [button('← Назад','menu')];
 function send(scope,id,message,rows=[],extra={}) {
   return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{}),...extra});
 }
@@ -288,6 +288,13 @@ async function partner(user,txt,cb) {
     return s('Сохранено.',[[button('Профиль','profile')],back]);
   }
   if (cb==='people') return s('Кого показать?',[[button('Ученики','students'),button('Участники','refs')],back]);
+  if (cb==='structure_my') {
+    const tree=referralTree({db,partnerId:p.id,depth:2});
+    const first=tree.level1.map(x=>'№'+x.id+' · '+x.name).join('\n')||'—';
+    const second=tree.level2.map(x=>'№'+x.id+' · '+x.name+' · через №'+x.via).join('\n')||'—';
+    const students=all('SELECT id,status FROM leads WHERE partner=? ORDER BY id DESC LIMIT 20',p.id);
+    return s('🧩 Моя структура\n\nУченики ('+students.length+')\n'+(students.map(x=>'Заявка №'+x.id+' · '+x.status).join('\n')||'—')+'\n\nПриглашённые участники ('+tree.level1.length+')\n'+first+'\n\nИх приглашённые ('+tree.level2.length+')\n'+second,[[button('Ученики и команда','hub_people')],back]);
+  }
   if (cb==='payouts_history') {
     const rows=all('SELECT * FROM payouts WHERE partner=? ORDER BY id DESC LIMIT 30',p.id);
     if (!rows.length) return s('Выплат пока не было. Здесь появятся дата, сумма и номер заявки.',[[button('Финансы','money')],back]);
@@ -311,7 +318,7 @@ async function partner(user,txt,cb) {
   }
   if (cb==='menu') return partnerMenu(s,p);
   if (cb==='hub_money') return s('💰 Финансы\n\nНачисления, выплаты и как всё считается.',[[button('Сводка и начисления','money')],[button('📜 История выплат','payouts_history')],back]);
-  if (cb==='hub_people') return s('👥 Ученики и команда\n\nТвои ученики и участники, которых ты пригласил.',[[button('Мои ученики','students'),button('Приглашённые участники','refs')],back]);
+  if (cb==='hub_people') return s('👥 Ученики и команда\n\nТвои ученики и участники, которых ты пригласил.',[[button('Мои ученики','students'),button('Приглашённые участники','refs')],[button('Моя структура','structure_my')],back]);
   if (cb==='hub_invite') return s('🔗 Пригласить\n\nСсылка для учеников — основной поток. Приглашение участников — дополнительный.',[[button('🎯 Ссылка для учеников','mylink')],[button('🤝 Приглашение участника','myref')],[button('Готовые шаблоны','invitations')],back]);
   if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
   if (cb==='hub_profile') return s('👤 Профиль\n\nДанные для связи и выплат видишь только ты и владелец.',[[button('Мои данные и реквизиты','profile')],back]);
