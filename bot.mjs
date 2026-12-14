@@ -12,18 +12,22 @@ const DB_PATH = process.env.BOT_DB || (process.argv.includes('--self-test') || p
 const { db, get, all, run, exec, transaction } = openDb(DB_PATH);
 migrate(db);
 
-// Условия лежат в settings.terms и переживают обновления кода. Если там старый текст
-// с потолком второго уровня 2 000 ₽ (фактически максимум 100 ₽) — заменяем на актуальный.
-try {
-  const storedTerms=(get("SELECT value FROM settings WHERE key='terms'")||{}).value || '';
-  const looksStale=/второй уровень/i.test(storedTerms) && !/5 ?% от (его )?комиссии/i.test(storedTerms);
-  if (looksStale) save('terms', programTerms);
-} catch { /* таблицы может ещё не быть на пустой базе — не мешаем старту */ }
+
 // Локальный «мини-Телеграм» для многопользовательских прогонов: TELEGRAM_API_BASE=http://127.0.0.1:8899
 const API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/$/,'');
 const log = makeLogger({ db, file: process.env.BOT_LOG_FILE || (DB_PATH === ':memory:' ? null : DB_PATH + '.log') });
 const setting = key => get('SELECT value FROM settings WHERE key=?',key)?.value;
 const save = (key,value) => run('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,String(value));
+
+// Условия лежат в settings.terms и переживают обновления кода. Если там старый текст
+// с потолком второго уровня 2 000 ₽ (фактически максимум 100 ₽) — заменяем на актуальный.
+try {
+  const storedTerms=(get("SELECT value FROM settings WHERE key='terms'")||{}).value || '';
+  // Противоречие: «потолок второго уровня 2 000 ₽» при фактическом максимуме 100 ₽.
+  const looksStale=/Потолок второго уровня\s*[—-]\s*2\s?000/i.test(storedTerms);
+  if (looksStale) save('terms', programTerms);
+} catch { /* таблицы может ещё не быть на пустой базе — не мешаем старту */ }
+
 if (setting('terms_version') !== 'lesson-commission-20pct-cap-2000-v1') {
   save('terms',programTerms);
   save('terms_version','lesson-commission-20pct-cap-2000-v1');
