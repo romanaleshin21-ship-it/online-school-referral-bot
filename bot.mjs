@@ -170,6 +170,12 @@ async function partner(user,txt,cb) {
   }
   if (current?.startsWith('lead:') && txt && !cb && !txt.startsWith('/')) {
     const ref=Number(current.split(':')[1]);
+    // Заявка-пустышка («1», «тест») не должна уходить координатору: просим детали.
+    const letters=(txt.match(/[а-яёa-z]/gi)||[]).length;
+    const digits=(txt.match(/\d/g)||[]).length;
+    if (txt.trim().length < 12 || letters < 3) {
+      return s('Чтобы координатор понял задачу, добавьте детали одним сообщением: класс ребёнка, предмет и удобное время.\n\nНапример: «8 класс, математика, будни после 18:00».',[[button('Отмена','cancel')]]);
+    }
     const result=run('INSERT INTO leads(partner,tg,name,username,comment) VALUES(?,?,?,?,?) ON CONFLICT(tg) DO NOTHING',ref,id,user.first_name,user.username||null,txt.slice(0,1000));
     state('partner',id,'');
     if (result.changes) {
@@ -177,7 +183,7 @@ async function partner(user,txt,cb) {
       await notifyParticipant(id,'Заявка №'+result.lastInsertRowid+' принята. Координатор свяжется с вами в Telegram, уточнит стоимость и время пробного урока.');
       await notify('Новая заявка №'+result.lastInsertRowid+' от участника №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000));
     }
-    return s('Спасибо! Заявка зарегистрирована. Координатор EDUCATION TRAFFIC свяжется с вами в Telegram, уточнит стоимость и расписание и поможет записаться на бесплатный пробный урок.');
+    return s('Спасибо! Заявка №'+result.lastInsertRowid+' зарегистрирована.\n\nЧто дальше: координатор EDUCATION TRAFFIC напишет вам в Telegram в течение рабочего дня, уточнит стоимость и время и запишет на бесплатный пробный урок 45–60 минут.',[[button('Узнать статус','lead_status')]]);
   }
   if (!p) {
     // Ученик, который уже оставил заявку, не должен попадать в тупик — показываем её статус.
