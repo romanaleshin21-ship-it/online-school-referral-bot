@@ -19,7 +19,14 @@ if (setting('terms_version') !== 'lesson-commission-20pct-cap-2000-v1') {
 }
 const person = id => get('SELECT * FROM people WHERE id=?',id);
 const action = (p,value) => run('INSERT INTO events(partner,action) VALUES(?,?)',p,value);
-const limits = rows => rows.join('\n') || 'Пока пусто.';
+// Показываем не больше maxRows строк и честно пишем, сколько скрыто:
+// иначе Telegram-лимит 4000 знаков обрывал список на полуслове.
+const limits = (rows, maxRows = 20) => {
+  const list = Array.isArray(rows) ? rows : [String(rows)];
+  const shown = list.slice(0, maxRows);
+  const rest = list.length - shown.length;
+  return (shown.join('\n') || 'Пока пусто.') + (rest > 0 ? '\n…и ещё ' + rest : '');
+};
 const guidePageSize = 5;
 const courses = {
   ege: ['ЕГЭ','Подготовка к ЕГЭ по выбранному предмету.'],
@@ -260,6 +267,8 @@ async function partner(user,txt,cb) {
     const text='Здравствуйте! Я помогаю подобрать репетитора под цель ребёнка. Пробный урок 45–60 минут: разбор одного слабого места и честная обратная связь. Записаться можно здесь: '+url;
     const cardText=businessCard.student.replace(/\{name\}/g,p.name).replace(/\{link\}/g,url);
     return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>\n\n📇 Визитка (для пересылки):\n\n<code>'+htmlEscape(cardText)+'</code>',[
+      ...(copyButtons(text)||[]),
+      ...(text.length>250?[{text:'📋 Скопировать готовое сообщение',copy_text:{text:text.slice(0,250)}}]:[]),
       ...(copyButtons(cardText)||[]),
       [button('Профиль','profile')],...back
     ],{parse_mode:'HTML'});
