@@ -121,12 +121,9 @@ const cleanBank = v => { const t=String(v).trim().replace(/[:\n\r]/g,' ').replac
 const mask = v => !v ? '' : String(v).replace(/\d(?=\d{4})/g,'•');
 function partnerMenu(s,p) {
   return s('Участник №'+p.id+'\n\n🎯 Ссылка для учеников (основное): '+(leadLink(p)||'отключена')+'\n🤝 Приглашение для участников (дополнительно): '+link(p.id,'ref'),[
-    [button('Финансы','money'),button('Ученики и участники','people')],
-    [button('Ссылка для учеников','mylink'),button('Пригласить участника','myref')],
-    [button('Профиль и реквизиты','profile'),button('Вопросы','questions')],
-    [button('Условия','terms'),button('Курсы','courses')],
-    [button('Как привлекать учеников','guides'),button('Родительские собрания','parents')],
-    [button('Готовые приглашения','invitations'),button('Преподаватели','teachers')]
+    [button('💰 Финансы','hub_money'),button('👥 Ученики и команда','hub_people')],
+    [button('🔗 Пригласить','hub_invite'),button('📚 Обучение и материалы','hub_learn')],
+    [button('👤 Профиль','hub_profile'),button('❓ Помощь и условия','hub_help')]
   ]);
 }
 async function partner(user,txt,cb) {
@@ -312,6 +309,13 @@ async function partner(user,txt,cb) {
       ...(contact?[[{text:'Написать владельцу',url:contact}]]:[]),back
     ]);
   }
+  if (cb==='menu') return partnerMenu(s,p);
+  if (cb==='hub_money') return s('💰 Финансы\n\nНачисления, выплаты и как всё считается.',[[button('Сводка и начисления','money')],[button('📜 История выплат','payouts_history')],back]);
+  if (cb==='hub_people') return s('👥 Ученики и команда\n\nТвои ученики и участники, которых ты пригласил.',[[button('Мои ученики','students'),button('Приглашённые участники','refs')],back]);
+  if (cb==='hub_invite') return s('🔗 Пригласить\n\nСсылка для учеников — основной поток. Приглашение участников — дополнительный.',[[button('🎯 Ссылка для учеников','mylink')],[button('🤝 Приглашение участника','myref')],[button('Готовые шаблоны','invitations')],back]);
+  if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
+  if (cb==='hub_profile') return s('👤 Профиль\n\nДанные для связи и выплат видишь только ты и владелец.',[[button('Мои данные и реквизиты','profile')],back]);
+  if (cb==='hub_help') return s('❓ Помощь и условия',[[button('Задать вопрос','questions'),button('Условия программы','terms')],back]);
   if (cb==='terms') return s(setting('terms')||programTerms,[back]);
   if (cb==='guides' || /^gp:\d+$/.test(cb||'')) {
     const page=cb==='guides'?0:Number(cb.slice(3));
