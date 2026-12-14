@@ -271,9 +271,9 @@ async function partner(user,txt,cb) {
     const text='Здравствуйте! Я помогаю подобрать репетитора под цель ребёнка. Пробный урок 45–60 минут: разбор одного слабого места и честная обратная связь. Записаться можно здесь: '+url;
     const cardText=businessCard.student.replace(/\{name\}/g,p.name).replace(/\{link\}/g,url);
     return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>\n\n📇 Визитка (для пересылки):\n\n<code>'+htmlEscape(cardText)+'</code>',[
-      ...(copyButtons(text)||[]),
-      ...(text.length>250?[{text:'📋 Скопировать готовое сообщение',copy_text:{text:text.slice(0,250)}}]:[]),
-      ...(copyButtons(cardText)||[]),
+      ...(copyButtons(text)||[]).map(b=>[b]),
+      ...(text.length>250?[[{text:'📋 Скопировать готовое сообщение',copy_text:{text:text.slice(0,250)}}]]:[]),
+      ...(copyButtons(cardText)||[]).map(b=>[b]),
       [button('Профиль','profile')],...back
     ],{parse_mode:'HTML'});
   }
@@ -319,7 +319,7 @@ async function partner(user,txt,cb) {
     const url=leadLink(p)||'';
     const text=String(item.text||'').replace(/\{link\}/g,url).replace(/\{name\}/g,p.name);
     return send('partner',id,'✍️ '+(item.title||item.audience)+'\n\n<code>'+htmlEscape(text)+'</code>\n\nНажми на текст или кнопку ниже, чтобы скопировать.',[
-      ...(copyButtons(text)||[]),
+      ...(copyButtons(text)||[]).map(b=>[b]),
       [button('К скриптам','scripts_lib')],back
     ],{parse_mode:'HTML'});
   }
@@ -337,7 +337,7 @@ async function partner(user,txt,cb) {
     const url=leadLink(p)||'';
     const text=String(raw).replace(/\{link\}/g,url).replace(/\{name\}/g,p.name);
     return send('partner',id,'📇 Визитка\n\n<code>'+htmlEscape(text)+'</code>',[
-      ...(copyButtons(text)||[]),
+      ...(copyButtons(text)||[]).map(b=>[b]),
       [button('К визиткам','cards')],back
     ],{parse_mode:'HTML'});
   }
@@ -393,14 +393,13 @@ async function partner(user,txt,cb) {
     const [title,body]=allGuides[Number(cb.slice(2))];
     return s(title+'\n\n'+body+(leadLink(p)?'\n\nТвоя ссылка для учеников\n'+leadLink(p):''),[[button('К списку способов','gp:'+Math.floor(Number(cb.slice(2))/guidePageSize))],back]);
   }
-  if (cb==='objections') {
+  if (cb==='objections' || /^obj:\d+$/.test(cb||'')) {
     const page=Math.max(0,Number((/^obj:(\d+)$/.exec(cb||'')||[])[1]||0));
     const [name,answer,next]=objections[page]||[];
     if (!name) return s('Возражения закончились.',[[button('К способам','guides')],back]);
     const nav=[[button('← Пред','obj:'+Math.max(0,page-1)),button('→ След','obj:'+Math.min(objections.length-1,page+1))]];
     return s('💬 «'+name+'»\n\nЧто ответить\n'+answer+'\n\nСледующий шаг\n'+next+'\n\n('+(page+1)+' из '+objections.length+')',[...nav,[button('К способам','guides')],back]);
   }
-  if (cb?.startsWith('obj:')) return s('Возражение не найдено.',[[button('К возражениям','objections')],back]);
   if (cb==='teachers') return s(teacherIntro+'\n\nВыбери преподавателя:',[
     ...teachers.map(([key,name])=>[button(name,'teacher:'+key)]),back
   ]);
