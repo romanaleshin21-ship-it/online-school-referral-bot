@@ -195,7 +195,7 @@ async function partner(user,txt,cb) {
       const phone=cleanPhone(txt||'');
       if (!phone) return s('Не понял номер. Пришли телефон цифрами, например +7 999 123-45-67.',[...cancel,[button('Пропустить','skip:phone')]]);
       state('partner',id,'reg_card:'+inviter+':'+phone);
-      return s('Телефон сохранён. Пришли номер карты для выплат — 16–19 цифр.',[...cancel,[button('Пропустить','skip:card')]]);
+      return s('Телефон сохранён. Пришли номер карты для выплат — 16–19 цифр.',[...cancel]);
     }
     if (current?.startsWith('reg_card:')) {
       const [,inv,phone]=current.split(':');
@@ -365,8 +365,9 @@ async function partner(user,txt,cb) {
   if (cb==='questions') {
     const username=setting('owner_contact')||setting('owner_username');
     const contact=username?'https://t.me/'+username:owner()?'tg://user?id='+owner():null;
-    return s('По всем вопросам пиши владельцу проекта в Telegram.'+(username?'\n@'+username:''),[
-      ...(contact?[[{text:'Написать владельцу',url:contact}]]:[]),back
+    return s('По всем вопросам пиши владельцу проекта в Telegram.'+(username?'\n@'+username:'')+'\n\nИли задай вопрос прямо здесь — он придёт владельцу.',[
+      ...(contact?[[{text:'Написать владельцу',url:contact}]]:[]),
+      [button('Задать вопрос здесь','ask')],back
     ]);
   }
   if (cb==='menu') return partnerMenu(s,p);
