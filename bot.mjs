@@ -148,7 +148,8 @@ async function partner(user,txt,cb) {
   let current=state('partner',id);
   // Нажатие кнопки выходит из текстового режима (иначе следующий текст уйдёт не туда:
   // «Изменить карту» → «Финансы» → любой текст сохранялся как карта).
-  const KEEPS_STATE=/^(prof:|reg_|edit|ask$|skip:|ref:|lead:|cancel|join|menu|hub_|d:|e:)/;
+  // Хабы главного меню (hub_*) — такая же навигация, как «menu», поэтому состояние сбрасывают.
+  const KEEPS_STATE=/^(prof:|reg_|edit|ask$|skip:|ref:|lead:|cancel|join|menu|d:|e:)/;
   if (cb && current && !KEEPS_STATE.test(cb)) { state('partner',id,''); current=''; }
   if (process.env.DEBUG_STATE) console.log('DBG state for',id,'=',JSON.stringify(current));
   const start=/^\/start(?: (\S+))?$/.exec(txt);
@@ -577,7 +578,9 @@ async function admin(user,txt,cb) {
         (SELECT COUNT(*) FROM leads l WHERE l.partner=p.id) AS students,
         (SELECT COUNT(*) FROM finance f WHERE f.partner=p.id AND f.level=2) AS l2
       FROM people p ORDER BY p.id`);
-    const page=Math.max(0,Number(arg)||0), perPage=15;
+    // Кнопка пагинации приходит callback-ом (txt пустой, arg пустой) — номер страницы берём из cb.
+    const pageArg=/^structure:(\d+)$/.test(cb||'')?Number(cb.slice(10)):(Number(arg)||0);
+    const page=Math.max(0,pageArg), perPage=15;
     const slice=rows.slice(page*perPage,page*perPage+perPage);
     const items=slice.map(x=>'№'+x.id+' '+x.name+' · пригласил участников: '+x.invited+' · учеников: '+x.students+(x.l2?' · 5%-начислений: '+x.l2:''));
     const pages=Math.ceil(rows.length/perPage);
