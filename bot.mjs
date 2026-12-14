@@ -144,6 +144,7 @@ async function partner(user,txt,cb) {
   if (start) {
     state('partner',id,'');
     const lead=/^lead_(\d+)$/.exec(start[1]||'');
+    if (start[1] && /^lead_/.test(start[1]) && !lead) return s('Ссылка на заявку повреждена — в ней нет номера участника. Попросите прислать ссылку заново или зарегистрируйтесь сами.',[[button('Зарегистрироваться','join')]]);
     if (lead && person(Number(lead[1]))) {
       if (p?.id===Number(lead[1])) return s('Это твоя ссылка для учеников.',[back]);
       if (get('SELECT id FROM leads WHERE tg=?',id)) return s('Ваша заявка уже зарегистрирована.');
@@ -165,7 +166,7 @@ async function partner(user,txt,cb) {
   }
   if (cb==='cancel') {
     state('partner',id,'');
-    return p?partnerMenu(s,p):s('Действие отменено.');
+    return p?partnerMenu(s,p):s('Действие отменено. Начать заново — /start.',[[button('Зарегистрироваться','join')]]);
   }
   if (current?.startsWith('lead:') && txt && !cb && !txt.startsWith('/')) {
     const ref=Number(current.split(':')[1]);
@@ -179,6 +180,14 @@ async function partner(user,txt,cb) {
     return s('Спасибо! Заявка зарегистрирована. Координатор EDUCATION TRAFFIC свяжется с вами в Telegram, уточнит стоимость и расписание и поможет записаться на бесплатный пробный урок.');
   }
   if (!p) {
+    // Ученик, который уже оставил заявку, не должен попадать в тупик — показываем её статус.
+    const myLead=get('SELECT id,status,created_at FROM leads WHERE tg=? ORDER BY id DESC LIMIT 1',id);
+    if (myLead && !cb) {
+      return s('Ваша заявка №'+myLead.id+' — статус: '+myLead.status+'.\n\nКоординатор EDUCATION TRAFFIC свяжется с вами в Telegram: уточнит стоимость, время и запишет на бесплатный пробный урок.',[
+        [button('Задать вопрос','ask')],
+        [button('Узнать статус','lead_status')]
+      ]);
+    }
     const cancel=[[button('Отмена','cancel')]];
     // старт цепочки: пригласивший уже известен (из ссылки) или спрашиваем позже
     if (cb?.startsWith('join') || cb==='reg_start') {
@@ -262,7 +271,7 @@ async function partner(user,txt,cb) {
   if (cb==='money') {
     const summary=financeSummary({db,partnerId:p.id});
     const items=all('SELECT * FROM finance WHERE partner=? ORDER BY id DESC LIMIT 25',p.id);
-    const hint='Как считается: 20% от стоимости проведённого и оплаченного урока, максимум 2 000 ₽ с одного ученика. Второй уровень — 5% от твоей комиссии за приведённого участника. Выплаты — вручную на карту, после подтверждения уроков.';
+    const hint='Как считается: 20% от стоимости проведённого и оплаченного урока, максимум 2 000 ₽ с одного ученика. Второй уровень — 5% от комиссии приглашённого участника. Выплаты — вручную на карту, после подтверждения уроков.';
     return s('Начислено всего: '+summary.accrued+' ₽\nОжидает выплаты: '+summary.pending+' ₽\nВыплачено: '+summary.paid+' ₽\n\nПоследние начисления\n'+limits(items.map(x=>'Заявка №'+x.lead+' · '+(x.level===2?'второй уровень':'20%')+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽'))+'\n\n'+hint,[[button('📜 История выплат','payouts_history')],back]);
   }
   if (cb==='mylink') {
@@ -274,12 +283,12 @@ async function partner(user,txt,cb) {
       ...(copyButtons(text)||[]).map(b=>[b]),
       ...(text.length>250?[[{text:'📋 Скопировать готовое сообщение',copy_text:{text:text.slice(0,250)}}]]:[]),
       ...(copyButtons(cardText)||[]).map(b=>[b]),
-      [button('Профиль','profile')],...back
+      [button('Профиль','profile')],back
     ],{parse_mode:'HTML'});
   }
   if (cb==='myref') {
     const url=link(p.id,'ref');
-    return s('🤝 Приглашение для участников (дополнительный доход)\n\n'+url+'\n\nЗа приведённого участника начисляется 5% от его комиссии. Это дополнительный поток: основной доход — ученики.',[[button('Профиль','profile')],back]);
+    return s('🤝 Приглашение для участников (дополнительный доход)\n\n'+url+'\n\nЗа приведённого участника начисляется 5% от комиссии приглашённого участника. Это дополнительный поток: основной доход — ученики.',[[button('Профиль','profile')],back]);
   }
   if (cb==='profile') return s('👤 Профиль участника №'+p.id+'\n\nИмя: '+p.name+'\nTelegram ID: '+p.tg+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nЭти данные видишь только ты и владелец проекта.',[
     [button('Изменить телефон','prof:phone'),button('Изменить карту','prof:card')],
@@ -355,12 +364,18 @@ async function partner(user,txt,cb) {
     const total=rows.reduce((sum,x)=>sum+x.amount,0);
     return s('📜 История выплат (последние 30)\n\n'+body+'\n\nИтого показано: '+total+' ₽',[[button('Финансы','money')],back]);
   }
+  if (cb==='lead_status') {
+    const mine=all('SELECT id,status,created_at FROM leads WHERE tg=? ORDER BY id DESC LIMIT 5',id);
+    if (!mine.length) return s('Заявок по вашему Telegram не найдено.',[[button('Оставить заявку','join')]]);
+    const lines=mine.map(x=>'Заявка №'+x.id+' · '+x.status+(x.created_at?' · '+String(x.created_at).slice(0,10):''));
+    return s('Ваши заявки\n\n'+lines.join('\n'),[[button('Задать вопрос','ask')]]);
+  }
   if (cb==='students') return s(limits(all('SELECT id,status FROM leads WHERE partner=? ORDER BY id DESC LIMIT 40',p.id).map(x=>'Заявка №'+x.id+' · '+x.status)),[back]);
   if (cb==='refs') {
     const tree=referralTree({db,partnerId:p.id,depth:2});
     const first=tree.level1.map(x=>'№'+x.id+' · '+x.name).join('\n')||'—';
     const second=tree.level2.map(x=>'№'+x.id+' · '+x.name+' · через №'+x.via).join('\n')||'—';
-    return s('Первый уровень ('+tree.level1.length+')\n'+first+'\n\nВторой уровень ('+tree.level2.length+')\n'+second+'\n\nЗа второй уровень начисляется 5% от твоей комиссии.',[back]);
+    return s('Первый уровень ('+tree.level1.length+')\n'+first+'\n\nВторой уровень ('+tree.level2.length+')\n'+second+'\n\nЗа второй уровень начисляется 5% от комиссии приглашённого участника.',[back]);
   }
   if (cb==='questions') {
     const username=setting('owner_contact')||setting('owner_username');
@@ -376,7 +391,7 @@ async function partner(user,txt,cb) {
   if (cb==='hub_invite') return s('🔗 Пригласить\n\nСсылка для учеников — основной поток. Приглашение участников — дополнительный.',[[button('🎯 Ссылка для учеников','mylink')],[button('🤝 Приглашение участника','myref')],[button('Готовые шаблоны','invitations')],[button('Визитки для 4 аудиторий','cards')],back]);
   if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('План первой недели','week1'),button('Скрипты первого контакта','scripts_lib')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
   if (cb==='hub_profile') return s('👤 Профиль\n\nДанные для связи и выплат видишь только ты и владелец.',[[button('Мои данные и реквизиты','profile')],back]);
-  if (cb==='hub_help') return s('❓ Помощь и условия',[[button('Задать вопрос','questions'),button('Условия программы','terms')],[button('Частые вопросы','faq')],back]);
+  if (cb==='hub_help') return s('❓ Помощь и условия\n\nВопросы владельцу, условия программы и частые вопросы по деньгам.',[[button('Задать вопрос','questions'),button('Условия программы','terms')],[button('Частые вопросы','faq')],back]);
   if (cb==='terms') return s(setting('terms')||programTerms,[back]);
   if (cb==='guides' || /^gp:\d+$/.test(cb||'')) {
     const page=cb==='guides'?0:Number(cb.slice(3));
@@ -421,7 +436,7 @@ async function partner(user,txt,cb) {
       const copy=copyButtons(body,leadLink(p));
       return send('partner',id,'📋 Шаблон: '+invitation[0]+'\n\n<code>'+htmlEscape(body)+'</code>\n\nНажми на текст, чтобы скопировать.',[
         ...(copy.length?[copy]:[]),
-        [button('Все приглашения','invitations')],...back
+        [button('Все приглашения','invitations')],back
       ],{parse_mode:'HTML'});
     }
   }
@@ -490,7 +505,11 @@ async function admin(user,txt,cb) {
     return s('№'+p.id+' · '+p.name+'\nРегистрация (UTC): '+p.created+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nПриглашённые участники: '+(get('SELECT COUNT(*) c FROM people WHERE ref=?',p.id).c)+'\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
   }
   if (cb==='leads'||command==='leads') {
-    return s(limits(all('SELECT * FROM leads WHERE id>? ORDER BY id LIMIT 20',Number(arg)||0).map(x=>'№'+x.id+' · '+x.status+' · от №'+x.partner+' · /lead '+x.id)));
+    const rows=all('SELECT * FROM leads WHERE id>? ORDER BY id DESC LIMIT 20',Number(arg)||0);
+    return s('Заявки\n'+limits(rows.map(x=>{const who=(x.name||'без имени')+(x.username?' @'+x.username:'');
+      const what=String(x.comment||'').replace(/\s+/g,' ').slice(0,60);
+      const when=(x.created_at||'').slice(0,16).replace('T',' ');
+      return '№'+x.id+' · '+x.status+' · от №'+x.partner+'\n  '+who+' · '+when+'\n  '+what+'\n  карточка: /lead '+x.id;})),[...adminNav]);
   }
   if (command==='lead') {
     const x=get('SELECT * FROM leads WHERE id=?',Number(arg));
