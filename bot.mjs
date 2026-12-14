@@ -127,7 +127,7 @@ const link = (p,type) => 'https://t.me/'+publicName+'?start='+type+'_'+p;
 const studentLinkEnabled = () => setting('student_link_enabled') !== '0';
 const leadLink = p => studentLinkEnabled() ? link(p.id,'lead') : null;
 function register(user,ref,extra={}) {
-  const result=run('INSERT INTO people(tg,name,ref) VALUES(?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref);
+  const result=run('INSERT INTO people(tg,name,ref,registered_at) VALUES(?,?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref,new Date().toISOString());
   const fields=Object.entries(extra).filter(([key,value]) => value && ['phone','payout_card','payout_bank'].includes(key));
   for (const [key,value] of fields) run('UPDATE people SET '+key+'=? WHERE tg=?',value,user.id);
   return result;
@@ -192,7 +192,7 @@ async function partner(user,txt,cb) {
     if (txt.trim().length < 12 || letters < 3) {
       return s('Чтобы координатор понял задачу, добавьте детали одним сообщением: класс ребёнка, предмет и удобное время.\n\nНапример: «8 класс, математика, будни после 18:00».',[[button('Отмена','cancel')]]);
     }
-    const result=run('INSERT INTO leads(partner,tg,name,username,comment) VALUES(?,?,?,?,?) ON CONFLICT(tg) DO NOTHING',ref,id,user.first_name,user.username||null,txt.slice(0,1000));
+    const result=run('INSERT INTO leads(partner,tg,name,username,comment,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(tg) DO NOTHING',ref,id,user.first_name,user.username||null,txt.slice(0,1000),new Date().toISOString());
     state('partner',id,'');
     if (result.changes) {
       action(ref,'Заявка №'+result.lastInsertRowid);
@@ -272,7 +272,6 @@ async function partner(user,txt,cb) {
       const human=(phone||card||bank)?'Данные для выплат сохранены. ':'';
       await s(human+'Готово! Твой номер — №'+newPartner.id+'.\n\nС чего начать: возьми ссылку для учеников и отправь её первому знакомому.');
       // сразу показываем меню с подсказкой, чтобы не оставлять в тупике
-      await partnerMenu(s,newPartner);
       return partnerMenu(s,newPartner);
     }
     const leadNow=get('SELECT id,status FROM leads WHERE tg=? ORDER BY id DESC LIMIT 1',id);
@@ -381,7 +380,10 @@ async function partner(user,txt,cb) {
     const tree=referralTree({db,partnerId:p.id,depth:2});
     const first=tree.level1.map(x=>'№'+x.id+' · '+x.name).join('\n')||'—';
     const second=tree.level2.map(x=>'№'+x.id+' · '+x.name+' · через №'+x.via).join('\n')||'—';
-    const students=all('SELECT id,status FROM leads WHERE partner=? ORDER BY id DESC LIMIT 20',p.id);
+    const l1ids=tree.level1.map(x=>x.id);
+    const studentsMine=all('SELECT id,status,partner FROM leads WHERE partner=? ORDER BY id DESC LIMIT 20',p.id);
+    const studentsInvited=l1ids.length?all('SELECT id,status,partner FROM leads WHERE partner IN ('+l1ids.map(()=>'?').join(',')+') ORDER BY id DESC LIMIT 20',...l1ids):[];
+    const students=[...studentsMine,...studentsInvited];
     return s('🧩 Моя структура\n\nУченики ('+students.length+')\n'+(students.map(x=>'Заявка №'+x.id+' · '+x.status).join('\n')||'—')+'\n\nПриглашённые участники ('+tree.level1.length+')\n'+first+'\n\nИх приглашённые ('+tree.level2.length+')\n'+second,[[button('Ученики и команда','hub_people')],back]);
   }
   if (cb==='payouts_history') {
@@ -606,7 +608,18 @@ async function admin(user,txt,cb) {
     const rows=all('SELECT f.lead, f.partner, f.level, f.amount, f.paid_amount FROM finance f WHERE f.id>? ORDER BY f.id DESC LIMIT 25',Number(arg)||0);
     return s('Начисления (последние 25)\n'+limits(rows.map(x=>'Заявка №'+x.lead+' · уровень '+x.level+' · участник №'+x.partner+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽')));
   }
-  if (cb==='payments'||command==='payments') return s(limits(all('SELECT f.lead, f.partner AS payee, f.level, f.amount, f.paid_amount FROM finance f WHERE f.amount>f.paid_amount AND f.lead>? ORDER BY f.lead, f.level LIMIT 25',Number(arg)||0).map(x=>'Заявка №'+x.lead+' · участник №'+x.payee+(x.level===2?' (5% второго уровня)':'')+' · к выплате '+(x.amount-x.paid_amount)+' ₽')));
+  if (cb==='payments'||command==='payments'||/^payments:\d+$/.test(cb||'')) {
+    const pPage=Math.max(0,Number((/^payments:(\d+)$/.exec(cb||'')||[])[1]||arg||0));
+    const perPage=12;
+    const pendingRows=all('SELECT f.lead, f.partner AS payee, f.level, f.amount, f.paid_amount FROM finance f WHERE f.amount>f.paid_amount ORDER BY f.lead, f.level');
+    const pPages=Math.ceil(pendingRows.length/perPage);
+    const slice=PendingSlice(pendingRows,pPage,perPage);
+    const pPager=[];
+    if (pPage>0) pPager.push(button('← Пред','payments:'+(pPage-1)));
+    if (pPage+1<pPages) pPager.push(button('Дальше →','payments:'+(pPage+1)));
+    const pBody=slice.map(x=>'Заявка №'+x.lead+' · участник №'+x.payee+(x.level===2?' (5% второго уровня)':'')+' · к выплате '+(x.amount-x.paid_amount)+' ₽').join('\n')||'выплат к выдаче нет';
+    return s('💸 К выплате'+(pPages>1?' · '+(pPage+1)+'/'+pPages:'')+'\n\n'+pBody,[...(pPager.length?[pPager]:[]),...adminNav]);
+  }
   if (cb==='export'||command==='export') {
     return s('📤 Выгрузка выплат в Excel (CSV, открывается двойным кликом)\n\nВыбери период:',[
       [button('Полная','exp:full'),button('За этот месяц','exp:month')],
@@ -627,7 +640,7 @@ async function admin(user,txt,cb) {
       const rawRows=csvToRows(result.csv).map(r=>r.map((v,i)=>toNumber(v.startsWith("'")?v.slice(1):v,i)));
       const payload=asCsv?result.csv:buildXlsx({rows:rawRows});
       await sendDocument('admin',id,fileName,payload,'Выгрузка: '+mode+' · строк: '+result.rows,asCsv?'text/csv':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      markExported({db,batchId:result.batchId,file:result.fileName,now:new Date()});
+      markExported({db,batchId:result.batchId,file:fileName,now:new Date()});
       save('last_export_batch',String(result.batchId));
       action(null,'Выгрузка '+mode+' · строк '+result.rows);
       return s('Файл отправлен: '+fileName+'\nСтрок: '+result.rows+'\nПериод: '+(result.periodFrom||'—')+' … '+(result.periodTo||'—'),[[button('Выгрузка','export')],...adminNav]);
