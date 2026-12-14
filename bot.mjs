@@ -260,7 +260,9 @@ async function partner(user,txt,cb) {
         await notify('Новый участник №'+newPartner.id+' — '+newPartner.name+'\n'+(ref?'Пригласил №'+ref:'Пришёл самостоятельно')+'\nТелефон: '+(phone?phone.replace(/\d(?=\d{2})/g,'*'):'—')+'\nКарта: '+(card?card.replace(/\d(?=\d{4})/g,'*'):'—')+'\nБанк: '+(bank||'—')+'\nПолные реквизиты — в карточке участника.');
       }
       const human=(phone||card||bank)?'Данные для выплат сохранены. ':'';
-      await s(human+'Готово! Твой номер — №'+newPartner.id+'.');
+      await s(human+'Готово! Твой номер — №'+newPartner.id+'.\n\nС чего начать: возьми ссылку для учеников и отправь её первому знакомому.');
+      // сразу показываем меню с подсказкой, чтобы не оставлять в тупике
+      await partnerMenu(s,newPartner);
       return partnerMenu(s,newPartner);
     }
     return s('Сначала зарегистрируйся.',[[button('Зарегистрироваться','join')]]);
@@ -405,7 +407,12 @@ async function partner(user,txt,cb) {
   if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('План первой недели','week1'),button('Скрипты первого контакта','scripts_lib')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
   if (cb==='hub_profile') return s('👤 Профиль\n\nДанные для связи и выплат видишь только ты и владелец.',[[button('Мои данные и реквизиты','profile')],back]);
   if (cb==='hub_help') return s('❓ Помощь и условия\n\nВопросы владельцу, условия программы и частые вопросы по деньгам.',[[button('Задать вопрос','questions'),button('Условия программы','terms')],[button('Частые вопросы','faq')],back]);
-  if (cb==='terms') return s(setting('terms')||programTerms,[back]);
+  if (cb==='terms') {
+    const stored=(setting('terms')||'').trim();
+    // Устаревший текст в базе (например, старый потолок второго уровня) не должен вводить в заблуждение.
+    const stale=/второй уровень/i.test(stored) && !/5 % от его комиссии|5% от его комиссии/i.test(stored);
+    return s(stale||!stored?programTerms:stored,[back]);
+  }
   if (cb==='guides' || /^gp:\d+$/.test(cb||'')) {
     const page=cb==='guides'?0:Number(cb.slice(3));
     const first=page*guidePageSize;
@@ -436,7 +443,7 @@ async function partner(user,txt,cb) {
     const teacher=teachers.find(([key])=>key===cb.slice(8));
     if (!teacher) return s('Такого преподавателя нет в списке.',[[button('К преподавателям','teachers')],back]);
     const [,name,subjects,experience]=teacher;
-    return s('🎓 '+name+'\n\n📚 '+subjects+'\n\n✨ '+experience+'\n\nРезультаты приведены по данным команды и не гарантируют конкретный балл. Чтобы обсудить запрос, укажи класс, экзамен, предмет и удобное время. Координатор EDUCATION TRAFFIC поможет уточнить цену и записаться на бесплатный пробный урок.',[[button('К преподавателям','teachers')],back]);
+    return s('🎓 '+name+'\n\n📚 '+subjects+'\n\n✨ '+experience+'\n\nРезультаты приведены по данным команды и не гарантируют конкретный балл. Чтобы обсудить запрос, укажи класс, экзамен, предмет и удобное время. Координатор EDUCATION TRAFFIC поможет уточнить цену и записаться на бесплатный пробный урок.',[[button('Задать вопрос','ask')],[button('К преподавателям','teachers')],back]);
   }
   if (cb==='invitations') return s('Выбери шаблон — текст можно скопировать одним касанием. Пиши только тем, кому это актуально; для публикации в группе сначала получи разрешение администратора.',[
     ...invitations.map(([title],i)=>[button(title,'invite:'+i)]),back
@@ -546,8 +553,14 @@ async function admin(user,txt,cb) {
         (SELECT COUNT(*) FROM leads l WHERE l.partner=p.id) AS students,
         (SELECT COUNT(*) FROM finance f WHERE f.partner=p.id AND f.level=2) AS l2
       FROM people p ORDER BY p.id`);
-    const items=rows.map(x=>'№'+x.id+' '+x.name+' · пригласил участников: '+x.invited+' · учеников: '+x.students+(x.l2?' · 5%-начислений: '+x.l2:''));
-    return s('🏢 Структура программы (кто кого привёл)\n\n'+(limits(items)||'участников пока нет')+'\n\nВсего участников: '+rows.length+'\nУчеников: '+get('SELECT COUNT(*) c FROM leads').c,[...adminNav]);
+    const page=Math.max(0,Number(arg)||0), perPage=15;
+    const slice=rows.slice(page*perPage,page*perPage+perPage);
+    const items=slice.map(x=>'№'+x.id+' '+x.name+' · пригласил участников: '+x.invited+' · учеников: '+x.students+(x.l2?' · 5%-начислений: '+x.l2:''));
+    const pages=Math.ceil(rows.length/perPage);
+    const pager=[];
+    if (page>0) pager.push(button('← Пред','structure:'+(page-1)));
+    if (page+1<pages) pager.push(button('Дальше →','structure:'+(page+1)));
+    return s('🏢 Структура программы (кто кого привёл)'+(pages>1?' · '+(page+1)+'/'+pages:'')+'\n\n'+(limits(items,perPage)||'участников пока нет')+'\n\nВсего участников: '+rows.length+'\nУчеников: '+get('SELECT COUNT(*) c FROM leads').c,[...(pager.length?[pager]:[]),...adminNav]);
   }
   if (cb==='perpartner'||command==='perpartner') {
     const rows=all(`SELECT p.id, p.name,
