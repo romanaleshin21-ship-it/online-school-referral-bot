@@ -377,7 +377,7 @@ async function partner(user,txt,cb) {
   }
   return partnerMenu(s,p);
 }
-const adminNav=[[button('Участники','list'),button('Заявки','leads')],[button('Начисления','accruals'),button('Выплаты','payments')],[button('Вопросы','openq'),button('Выгрузка в Excel','export')],[button('Управление','help')]];
+const adminNav=[[button('Участники','list'),button('Структура','structure')],[button('Заявки','leads'),button('Начисления','accruals')],[button('Выплаты','payments'),button('Итоги по людям','perpartner')],[button('Вопросы','openq'),button('Выгрузка в Excel','export')],[button('Управление','help')]];
 async function admin(user,txt,cb) {
   const id=user.id,s=(t,r=adminNav)=>send('admin',id,t,r);
   if (!owner() && txt.startsWith('/claim ')) {
@@ -399,7 +399,7 @@ async function admin(user,txt,cb) {
     const p=person(Number(cb?.slice(2)||arg));
     if (!p) return s('Участник не найден.');
     const history=all('SELECT * FROM events WHERE partner=? ORDER BY id DESC LIMIT 15',p.id);
-    return s('№'+p.id+' · '+p.name+'\nРегистрация (UTC): '+p.created+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
+    return s('№'+p.id+' · '+p.name+'\nРегистрация (UTC): '+p.created+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nПриглашённые участники: '+(get('SELECT COUNT(*) c FROM people WHERE ref=?',p.id).c)+'\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
   }
   if (cb==='leads'||command==='leads') {
     return s(limits(all('SELECT * FROM leads WHERE id>? ORDER BY id LIMIT 20',Number(arg)||0).map(x=>'№'+x.id+' · '+x.status+' · от №'+x.partner+' · /lead '+x.id)));
@@ -420,6 +420,28 @@ async function admin(user,txt,cb) {
     return s('Сообщение доставлено.');
   }
   if (cb==='openq'||command==='questions') return s(limits(all('SELECT * FROM questions WHERE answer IS NULL AND id>? ORDER BY id LIMIT 10',Number(arg)||0).map(x=>'№'+x.id+' · от №'+x.partner+' · '+x.body.slice(0,220)+'\n/reply '+x.id+' текст')));
+  if (cb==='structure'||command==='structure') {
+    const rows=all(`SELECT p.id, p.name, p.ref,
+        (SELECT COUNT(*) FROM people c WHERE c.ref=p.id) AS invited,
+        (SELECT COUNT(*) FROM leads l WHERE l.partner=p.id) AS students,
+        (SELECT COUNT(*) FROM finance f WHERE f.partner=p.id AND f.level=2) AS l2
+      FROM people p ORDER BY p.id`);
+    const items=rows.map(x=>'№'+x.id+' '+x.name+' · пригласил участников: '+x.invited+' · учеников: '+x.students+(x.l2?' · 5%-начислений: '+x.l2:''));
+    return s('🏢 Структура программы (кто кого привёл)\n\n'+(limits(items)||'участников пока нет')+'\n\nВсего участников: '+rows.length+'\nУчеников: '+get('SELECT COUNT(*) c FROM leads').c,[...adminNav]);
+  }
+  if (cb==='perpartner'||command==='perpartner') {
+    const rows=all(`SELECT p.id, p.name,
+        COALESCE(SUM(f.amount),0) AS accrued,
+        COALESCE(SUM(f.paid_amount),0) AS paid,
+        COALESCE(SUM(f.amount-f.paid_amount),0) AS pending,
+        COUNT(DISTINCT CASE WHEN f.level=1 THEN f.lead END) AS students,
+        COUNT(CASE WHEN f.level=2 THEN 1 END) AS l2
+      FROM people p LEFT JOIN finance f ON f.partner=p.id
+      GROUP BY p.id HAVING accrued>0 OR students>0 ORDER BY pending DESC, accrued DESC`);
+    if (!rows.length) return s('Начислений пока нет.',[...adminNav]);
+    const items=rows.map(x=>'№'+x.id+' '+x.name+'\n  учеников: '+x.students+' · начислено '+x.accrued+' ₽ · выплачено '+x.paid+' ₽ · к выплате '+x.pending+' ₽'+(x.l2?' · 5%-строк: '+x.l2:''));
+    return s('💰 Итоги по людям\n\n'+limits(items),[...adminNav]);
+  }
   if (cb==='accruals'||command==='accruals') {
     const rows=all('SELECT f.lead, f.partner, f.level, f.amount, f.paid_amount FROM finance f WHERE f.id>? ORDER BY f.id DESC LIMIT 25',Number(arg)||0);
     return s('Начисления (последние 25)\n'+limits(rows.map(x=>'Заявка №'+x.lead+' · уровень '+x.level+' · участник №'+x.partner+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽')));
@@ -636,6 +658,13 @@ if (process.argv.includes('--self-test')) {
   const since=buildExport({db,mode:'since',sinceExportId:full.batchId,now:new Date()});
   assert.equal(since.rows,0,'since не повторяет выгруженное');
   console.log('Проверены регистрация по ссылке, реквизиты, второй уровень 5%, идемпотентность и выгрузка.');
+  // ── админка как оргпульт: структура и итоги по людям ──────────────────────
+  await admin({id:77},'','structure');
+  assert.ok(sent.at(-1).text.includes('Структура программы'),'раздел «Структура» отвечает');
+  assert.ok(/пригласил участников/.test(sent.at(-1).text),'в структуре видно, кто кого привёл');
+  await admin({id:77},'','perpartner');
+  assert.ok(/Итоги по людям|Начислений пока нет/.test(sent.at(-1).text),'раздел «Итоги по людям» отвечает');
+  console.log('Проверены орг-разделы админки (структура, итоги по людям).');
 } else if (process.argv.includes('--owner-code')) {
   console.log(randomBytes(24).toString('hex'));
 } else {
