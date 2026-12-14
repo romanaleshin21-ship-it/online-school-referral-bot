@@ -145,7 +145,11 @@ function partnerMenu(s,p) {
 }
 async function partner(user,txt,cb) {
   const id=user.id, s=(t,r)=>send('partner',id,t,r), p=get('SELECT * FROM people WHERE tg=?',id);
-  const current=state('partner',id);
+  let current=state('partner',id);
+  // Нажатие кнопки выходит из текстового режима (иначе следующий текст уйдёт не туда:
+  // «Изменить карту» → «Финансы» → любой текст сохранялся как карта).
+  const KEEPS_STATE=/^(prof:|reg_|edit|ask$|skip:|ref:|lead:|cancel|join|menu|hub_|d:|e:)/;
+  if (cb && current && !KEEPS_STATE.test(cb)) { state('partner',id,''); current=''; }
   if (process.env.DEBUG_STATE) console.log('DBG state for',id,'=',JSON.stringify(current));
   const start=/^\/start(?: (\S+))?$/.exec(txt);
   if (start) {
@@ -195,7 +199,8 @@ async function partner(user,txt,cb) {
   if (!p) {
     // Ученик, который уже оставил заявку, не должен попадать в тупик — показываем её статус.
     const myLead=get('SELECT id,status,created_at FROM leads WHERE tg=? ORDER BY id DESC LIMIT 1',id);
-    if (myLead && !cb) {
+    const inReg=(current||'').startsWith('reg_');
+    if (myLead && !cb && !inReg) {
       return s('Ваша заявка №'+myLead.id+' — статус: '+myLead.status+'.\n\nКоординатор EDUCATION TRAFFIC свяжется с вами в Telegram: уточнит стоимость, время и запишет на бесплатный пробный урок.',[
         [button('Задать вопрос','ask')],
         [button('Узнать статус','lead_status')]
@@ -547,7 +552,7 @@ async function admin(user,txt,cb) {
     return s('Сообщение доставлено.');
   }
   if (cb==='openq'||command==='questions') return s(limits(all('SELECT * FROM questions WHERE answer IS NULL AND id>? ORDER BY id LIMIT 10',Number(arg)||0).map(x=>'№'+x.id+' · от №'+x.partner+' · '+x.body.slice(0,220)+'\n/reply '+x.id+' текст')));
-  if (cb==='structure'||command==='structure') {
+  if (cb==='structure'||command==='structure'||/^structure:\d+$/.test(cb||'')) {
     const rows=all(`SELECT p.id, p.name, p.ref,
         (SELECT COUNT(*) FROM people c WHERE c.ref=p.id) AS invited,
         (SELECT COUNT(*) FROM leads l WHERE l.partner=p.id) AS students,
@@ -683,7 +688,9 @@ async function admin(user,txt,cb) {
   return s('Управление программой\n\n/person 100 — карточка\n/people 0 — список\n/lead 1 — детали заявки\n/status 1 contact — статус (new, contact, paid, closed, refund)\n/leadmsg 1 текст — сообщение ученику\n/reply 1 текст — ответ участнику\n/contact @username — контакт для вопросов (auto — из профиля)\n/export — выгрузка выплат (полная, за месяц, с последней)\n/credit 1 2000 — начислить 20% за проведённый и оплаченный урок стоимостью 2 000 ₽ (лимит 2 000 ₽ на ученика)\n/paid 1 — выплатить текущую сумму по заявке\n/terms текст — опубликовать условия\n/course ege описание — обновить курс (ege, oge, olymp)');
 }
 async function poll(scope,handler) {
-  let offset=Number(setting('offset:'+scope)||0);
+  // offset не храним между перезапусками: после рестарта шлюза старый offset
+  // выбрасывает апдейты с меньшим update_id без обработки (тихая потеря сообщений).
+  let offset=0;
   while (true) {
     try {
       const updates=await api(scope,'getUpdates',{offset,timeout:30,allowed_updates:['message','callback_query']});
