@@ -11,6 +11,14 @@ import { buildXlsx, csvToRows } from './lib/xlsx.mjs';
 const DB_PATH = process.env.BOT_DB || (process.argv.includes('--self-test') || process.argv.includes('--owner-code') ? ':memory:' : fileURLToPath(new URL('./data.sqlite', import.meta.url)));
 const { db, get, all, run, exec, transaction } = openDb(DB_PATH);
 migrate(db);
+
+// Условия лежат в settings.terms и переживают обновления кода. Если там старый текст
+// с потолком второго уровня 2 000 ₽ (фактически максимум 100 ₽) — заменяем на актуальный.
+try {
+  const storedTerms=(get("SELECT value FROM settings WHERE key='terms'")||{}).value || '';
+  const looksStale=/второй уровень/i.test(storedTerms) && !/5 ?% от (его )?комиссии/i.test(storedTerms);
+  if (looksStale) save('terms', programTerms);
+} catch { /* таблицы может ещё не быть на пустой базе — не мешаем старту */ }
 // Локальный «мини-Телеграм» для многопользовательских прогонов: TELEGRAM_API_BASE=http://127.0.0.1:8899
 const API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/$/,'');
 const log = makeLogger({ db, file: process.env.BOT_LOG_FILE || (DB_PATH === ':memory:' ? null : DB_PATH + '.log') });
@@ -549,7 +557,12 @@ async function admin(user,txt,cb) {
     const p=person(Number(cb?.slice(2)||arg));
     if (!p) return s('Участник не найден.');
     const history=all('SELECT * FROM events WHERE partner=? ORDER BY id DESC LIMIT 15',p.id);
-    return s('№'+p.id+' · '+p.name+'\nРегистрация (UTC): '+p.created+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nПриглашённые участники: '+(get('SELECT COUNT(*) c FROM people WHERE ref=?',p.id).c)+'\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
+    const toMsk=(v)=>{const raw=String(v||''); if(!raw) return '—';
+      const iso=raw.includes('T')?raw:raw.replace(' ','T')+'Z';
+      const d=new Date(iso); if(isNaN(d)) return raw;
+      return new Date(d.getTime()+3*3600*1000).toISOString().slice(0,16).replace('T',' ');};
+    const msk=toMsk(p.registered_at||p.created);
+    return s('№'+p.id+' · '+p.name+'\nРегистрация (МСК): '+msk+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nПриглашённые участники: '+(get('SELECT COUNT(*) c FROM people WHERE ref=?',p.id).c)+'\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
   }
   if (cb==='leads'||command==='leads') {
     const rows=all('SELECT * FROM leads WHERE id>? ORDER BY id DESC LIMIT 20',Number(arg)||0);
@@ -613,12 +626,14 @@ async function admin(user,txt,cb) {
     const perPage=12;
     const pendingRows=all('SELECT f.lead, f.partner AS payee, f.level, f.amount, f.paid_amount FROM finance f WHERE f.amount>f.paid_amount ORDER BY f.lead, f.level');
     const pPages=Math.ceil(pendingRows.length/perPage);
-    const slice=PendingSlice(pendingRows,pPage,perPage);
+    const slice=pendingRows.slice(pPage*perPage,pPage*perPage+perPage);
     const pPager=[];
     if (pPage>0) pPager.push(button('← Пред','payments:'+(pPage-1)));
     if (pPage+1<pPages) pPager.push(button('Дальше →','payments:'+(pPage+1)));
     const pBody=slice.map(x=>'Заявка №'+x.lead+' · участник №'+x.payee+(x.level===2?' (5% второго уровня)':'')+' · к выплате '+(x.amount-x.paid_amount)+' ₽').join('\n')||'выплат к выдаче нет';
-    return s('💸 К выплате'+(pPages>1?' · '+(pPage+1)+'/'+pPages:'')+'\n\n'+pBody,[...(pPager.length?[pPager]:[]),...adminNav]);
+    const sumPending=pendingRows.reduce((sum,x)=>sum+(x.amount-x.paid_amount),0);
+    const payees=new Set(pendingRows.map(x=>x.payee)).size;
+    return s('💸 К выплате: '+sumPending+' ₽ · строк '+pendingRows.length+' · человек '+payees+(pPages>1?' · страница '+(pPage+1)+'/'+pPages:'')+'\n\n'+pBody,[...(pPager.length?[pPager]:[]),...adminNav]);
   }
   if (cb==='export'||command==='export') {
     return s('📤 Выгрузка выплат в Excel (CSV, открывается двойным кликом)\n\nВыбери период:',[
