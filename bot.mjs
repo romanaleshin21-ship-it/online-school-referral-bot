@@ -1,5 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { faq, checklist, scripts, businessCards } from './content-faq.mjs';
 import { guides, extraGuides, objections, businessCard, invitations, lessons, programTerms, teachers, teacherIntro, parentMeetings, presentation } from './content.mjs';
 const allGuides=[...guides,...extraGuides];
 import { openDb, migrate, makeLogger } from './lib/db.mjs';
@@ -297,6 +298,47 @@ async function partner(user,txt,cb) {
     return s('Сохранено.',[[button('Профиль','profile')],back]);
   }
   if (cb==='people') return s('Кого показать?',[[button('Ученики','students'),button('Участники','refs')],back]);
+  if (cb==='faq') return s('❓ Частые вопросы\n\nВыбери вопрос:',[
+    ...faq.map(([q],i)=>[button(q.slice(0,60),'faq:'+i)]),back
+  ]);
+  if (/^faq:\d+$/.test(cb||'')) {
+    const [q,a]=faq[Number(cb.slice(4))]||[];
+    if (!q) return s('Вопрос не найден.',[[button('К вопросам','faq')],back]);
+    return s('❓ '+q+'\n\n'+a,[[button('К вопросам','faq')],back]);
+  }
+  if (cb==='week1') return s('📅 План первой недели\n\n'+checklist.map(x=>'День '+x.day+' — '+x.task+'\nИтог: '+x.result).join('\n\n'),[[button('8 способов','guides')],back]);
+  if (cb==='scripts_lib') return s('✍️ Скрипты первого контакта\n\nВыбери, куда писать:',[
+    ...scripts.map(([where],i)=>[button(where.slice(0,60),'script:'+i)]),back
+  ]);
+  if (/^script:\d+$/.test(cb||'')) {
+    const item=scripts[Number(cb.slice(7))]||[];
+    if (!item.length) return s('Скрипт не найден.',[[button('К скриптам','scripts_lib')],back]);
+    const body=Array.isArray(item[1])?item[1].join('\n'):String(item[1]);
+    const url=leadLink(p)||'';
+    const text=body.replace(/\{link\}/g,url).replace(/\{name\}/g,p.name);
+    return send('partner',id,'✍️ '+item[0]+'\n\n<code>'+htmlEscape(text)+'</code>\n\nНажми на текст или кнопку ниже, чтобы скопировать.',[
+      ...(copyButtons(text)||[]),
+      [button('К скриптам','scripts_lib')],back
+    ],{parse_mode:'HTML'});
+  }
+  if (cb==='cards') {
+    const keys=Object.keys(businessCards);
+    const names={student:'Ученику',parent:'Родителю',teacher:'Репетитору',blogger:'Блогеру'};
+    return s('📇 Визитки для 4 аудиторий\n\nВыбери, кому отправляешь:',[
+      ...keys.map(k=>[button(names[k]||k,'card:'+k)]),back
+    ]);
+  }
+  if (/^card:\w+$/.test(cb||'')) {
+    const key=cb.slice(5);
+    const raw=businessCards[key];
+    if (!raw) return s('Визитка не найдена.',[[button('К визиткам','cards')],back]);
+    const url=leadLink(p)||'';
+    const text=String(raw).replace(/\{link\}/g,url).replace(/\{name\}/g,p.name);
+    return send('partner',id,'📇 Визитка\n\n<code>'+htmlEscape(text)+'</code>',[
+      ...(copyButtons(text)||[]),
+      [button('К визиткам','cards')],back
+    ],{parse_mode:'HTML'});
+  }
   if (cb==='structure_my') {
     const tree=referralTree({db,partnerId:p.id,depth:2});
     const first=tree.level1.map(x=>'№'+x.id+' · '+x.name).join('\n')||'—';
@@ -328,10 +370,10 @@ async function partner(user,txt,cb) {
   if (cb==='menu') return partnerMenu(s,p);
   if (cb==='hub_money') return s('💰 Финансы\n\nНачисления, выплаты и как всё считается.',[[button('Сводка и начисления','money')],[button('📜 История выплат','payouts_history')],back]);
   if (cb==='hub_people') return s('👥 Ученики и команда\n\nТвои ученики и участники, которых ты пригласил.',[[button('Мои ученики','students'),button('Приглашённые участники','refs')],[button('Моя структура','structure_my')],back]);
-  if (cb==='hub_invite') return s('🔗 Пригласить\n\nСсылка для учеников — основной поток. Приглашение участников — дополнительный.',[[button('🎯 Ссылка для учеников','mylink')],[button('🤝 Приглашение участника','myref')],[button('Готовые шаблоны','invitations')],back]);
-  if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
+  if (cb==='hub_invite') return s('🔗 Пригласить\n\nСсылка для учеников — основной поток. Приглашение участников — дополнительный.',[[button('🎯 Ссылка для учеников','mylink')],[button('🤝 Приглашение участника','myref')],[button('Готовые шаблоны','invitations')],[button('Визитки для 4 аудиторий','cards')],back]);
+  if (cb==='hub_learn') return s('📚 Обучение и материалы\n\nСпособы привлечения, ответы на возражения, уроки, собрания и преподаватели.',[[button('8 способов привлечения','guides'),button('💬 Возражения','objections')],[button('План первой недели','week1'),button('Скрипты первого контакта','scripts_lib')],[button('Курсы','courses'),button('Родительские собрания','parents')],[button('Преподаватели','teachers')],back]);
   if (cb==='hub_profile') return s('👤 Профиль\n\nДанные для связи и выплат видишь только ты и владелец.',[[button('Мои данные и реквизиты','profile')],back]);
-  if (cb==='hub_help') return s('❓ Помощь и условия',[[button('Задать вопрос','questions'),button('Условия программы','terms')],back]);
+  if (cb==='hub_help') return s('❓ Помощь и условия',[[button('Задать вопрос','questions'),button('Условия программы','terms')],[button('Частые вопросы','faq')],back]);
   if (cb==='terms') return s(setting('terms')||programTerms,[back]);
   if (cb==='guides' || /^gp:\d+$/.test(cb||'')) {
     const page=cb==='guides'?0:Number(cb.slice(3));
