@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { guides, invitations, lessons, programTerms, teachers, teacherIntro, parentMeetings, presentation } from './content.mjs';
+import { guides, extraGuides, objections, businessCard, invitations, lessons, programTerms, teachers, teacherIntro, parentMeetings, presentation } from './content.mjs';
+const allGuides=[...guides,...extraGuides];
 import { openDb, migrate, makeLogger } from './lib/db.mjs';
 import { accrueLesson, payoutLead, financeSummary, referralTree } from './lib/finance.mjs';
 import { buildExport, markExported } from './lib/export.mjs';
@@ -59,6 +60,10 @@ async function sendDocument(scope,chatId,fileName,content,caption='',mime='text/
 const back = [button('Главное меню','menu')];
 function send(scope,id,message,rows=[],extra={}) {
   return api(scope,'sendMessage',{chat_id:id,text:message.slice(0,4000),...(rows.length?{reply_markup:{inline_keyboard:rows}}:{}),...extra});
+}
+async function notifyParticipant(tg,message) {
+  try { await api('partner','sendMessage',{chat_id:tg,text:String(message).slice(0,900)}); }
+  catch (error) { log.log({level:'warn',scope:'partner',tg,action:'notify_participant',error:error.message}); }
 }
 const htmlEscape = v => String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 function presentationHtml(ownerName) {
@@ -160,6 +165,7 @@ async function partner(user,txt,cb) {
     state('partner',id,'');
     if (result.changes) {
       action(ref,'Заявка №'+result.lastInsertRowid);
+      await notifyParticipant(id,'Заявка №'+result.lastInsertRowid+' принята. Координатор свяжется с вами в Telegram, уточнит стоимость и время пробного урока.');
       await notify('Новая заявка №'+result.lastInsertRowid+' от участника №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000));
     }
     return s('Спасибо! Заявка зарегистрирована. Координатор EDUCATION TRAFFIC свяжется с вами в Telegram, уточнит стоимость и расписание и поможет записаться на бесплатный пробный урок.');
@@ -248,14 +254,16 @@ async function partner(user,txt,cb) {
   if (cb==='money') {
     const summary=financeSummary({db,partnerId:p.id});
     const items=all('SELECT * FROM finance WHERE partner=? ORDER BY id DESC LIMIT 25',p.id);
-    return s('Начислено всего: '+summary.accrued+' ₽\nОжидает выплаты: '+summary.pending+' ₽\nВыплачено: '+summary.paid+' ₽\n\nПоследние начисления\n'+limits(items.map(x=>'Заявка №'+x.lead+' · '+(x.level===2?'второй уровень':'20%')+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽')),[back]);
+    const hint='Как считается: 20% от стоимости проведённого и оплаченного урока, максимум 2 000 ₽ с одного ученика. Второй уровень — 5% от твоей комиссии за приведённого участника. Выплаты — вручную на карту, после подтверждения уроков.';
+    return s('Начислено всего: '+summary.accrued+' ₽\nОжидает выплаты: '+summary.pending+' ₽\nВыплачено: '+summary.paid+' ₽\n\nПоследние начисления\n'+limits(items.map(x=>'Заявка №'+x.lead+' · '+(x.level===2?'второй уровень':'20%')+' · '+x.amount+' ₽ · выплачено '+x.paid_amount+' ₽'))+'\n\n'+hint,[[button('📜 История выплат','payouts_history')],back]);
   }
   if (cb==='mylink') {
     const url=leadLink(p);
     if (!url) return s('Ссылка для учеников сейчас отключена владельцем.',[[button('Профиль','profile')],back]);
     const text='Здравствуйте! Я помогаю подобрать репетитора под цель ребёнка. Пробный урок 45–60 минут: разбор одного слабого места и честная обратная связь. Записаться можно здесь: '+url;
-    return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>',[
-      ...(copyButtons(text)||[]),
+    const cardText=businessCard.student.replace(/\{name\}/g,p.name).replace(/\{link\}/g,url);
+    return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>\n\n📇 Визитка (для пересылки):\n\n<code>'+htmlEscape(cardText)+'</code>',[
+      ...(copyButtons(cardText)||[]),
       [button('Профиль','profile')],...back
     ],{parse_mode:'HTML'});
   }
@@ -283,6 +291,13 @@ async function partner(user,txt,cb) {
     return s('Сохранено.',[[button('Профиль','profile')],back]);
   }
   if (cb==='people') return s('Кого показать?',[[button('Ученики','students'),button('Участники','refs')],back]);
+  if (cb==='payouts_history') {
+    const rows=all('SELECT * FROM payouts WHERE partner=? ORDER BY id DESC LIMIT 30',p.id);
+    if (!rows.length) return s('Выплат пока не было. Здесь появятся дата, сумма и номер заявки.',[[button('Финансы','money')],back]);
+    const body=rows.map(x=>'• '+(x.paid_at||'').slice(0,10)+' · '+x.amount+' ₽ · заявка №'+x.lead+' · '+(x.level===2?'5% за участника':'20% за ученика')).join('\n');
+    const total=rows.reduce((sum,x)=>sum+x.amount,0);
+    return s('📜 История выплат (последние 30)\n\n'+body+'\n\nИтого показано: '+total+' ₽',[[button('Финансы','money')],back]);
+  }
   if (cb==='students') return s(limits(all('SELECT id,status FROM leads WHERE partner=? ORDER BY id DESC LIMIT 40',p.id).map(x=>'Заявка №'+x.id+' · '+x.status)),[back]);
   if (cb==='refs') {
     const tree=referralTree({db,partnerId:p.id,depth:2});
@@ -298,21 +313,30 @@ async function partner(user,txt,cb) {
     ]);
   }
   if (cb==='terms') return s(setting('terms')||programTerms,[back]);
-  if (cb==='guides' || /^gp:[0-4]$/.test(cb||'')) {
+  if (cb==='guides' || /^gp:\d+$/.test(cb||'')) {
     const page=cb==='guides'?0:Number(cb.slice(3));
     const first=page*guidePageSize;
     const nav=[];
     if (page>0) nav.push(button('← Назад','gp:'+(page-1)));
-    if (first+guidePageSize<guides.length) nav.push(button('Дальше →','gp:'+(page+1)));
-    return s('Выбери способ привлечения · '+(page+1)+'/'+Math.ceil(guides.length/guidePageSize),[
-      ...guides.slice(first,first+guidePageSize).map(([title],i)=>[button((first+i+1)+'. '+title,'g:'+(first+i))]),
+    if (first+guidePageSize<allGuides.length) nav.push(button('Дальше →','gp:'+(page+1)));
+    return s('Выбери способ привлечения · '+(page+1)+'/'+Math.ceil(allGuides.length/guidePageSize),[
+      [button('💬 Возражения клиентов','objections')],
+      ...allGuides.slice(first,first+guidePageSize).map(([title],i)=>[button((first+i+1)+'. '+title,'g:'+(first+i))]),
       ...(nav.length?[nav]:[]),back
     ]);
   }
-  if (cb?.startsWith('g:') && guides[Number(cb.slice(2))]) {
-    const [title,body]=guides[Number(cb.slice(2))];
+  if (cb?.startsWith('g:') && allGuides[Number(cb.slice(2))]) {
+    const [title,body]=allGuides[Number(cb.slice(2))];
     return s(title+'\n\n'+body+(leadLink(p)?'\n\nТвоя ссылка для учеников\n'+leadLink(p):''),[[button('К списку способов','gp:'+Math.floor(Number(cb.slice(2))/guidePageSize))],back]);
   }
+  if (cb==='objections') {
+    const page=Math.max(0,Number((/^obj:(\d+)$/.exec(cb||'')||[])[1]||0));
+    const [name,answer,next]=objections[page]||[];
+    if (!name) return s('Возражения закончились.',[[button('К способам','guides')],back]);
+    const nav=[[button('← Пред','obj:'+Math.max(0,page-1)),button('→ След','obj:'+Math.min(objections.length-1,page+1))]];
+    return s('💬 «'+name+'»\n\nЧто ответить\n'+answer+'\n\nСледующий шаг\n'+next+'\n\n('+(page+1)+' из '+objections.length+')',[...nav,[button('К способам','guides')],back]);
+  }
+  if (cb?.startsWith('obj:')) return s('Возражение не найдено.',[[button('К возражениям','objections')],back]);
   if (cb==='teachers') return s(teacherIntro+'\n\nВыбери преподавателя:',[
     ...teachers.map(([key,name])=>[button(name,'teacher:'+key)]),back
   ]);
@@ -487,6 +511,8 @@ async function admin(user,txt,cb) {
     try {
       run('UPDATE leads SET status=? WHERE id=?',target,x.id);
       action(x.partner,'Заявка №'+x.id+' · '+target);
+      const ownerRow=get('SELECT tg FROM people WHERE id=?',x.partner);
+      if (ownerRow?.tg) await notifyParticipant(ownerRow.tg,'Заявка №'+x.id+' — новый статус: '+target);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return s('Статус заявки обновлён. Уже начисленное вознаграждение сохранено.');
@@ -501,6 +527,12 @@ async function admin(user,txt,cb) {
     if (!result.ok) return s('Не начислено: '+(result.error||'ошибка расчёта'));
     if (result.alreadyExists) return s('Этот урок уже учтён (метка '+tag+'). Повторно не начисляю.');
     action(x.partner,'Комиссия '+result.level1.amount+' ₽ за урок по заявке №'+x.id);
+    const accOwner=get('SELECT tg FROM people WHERE id=?',result.level1.partner);
+    if (accOwner?.tg) await notifyParticipant(accOwner.tg,'Начислено '+result.level1.amount+' ₽ (20%) по заявке №'+x.id+'.');
+    if (result.level2) {
+      const accL2=get('SELECT tg FROM people WHERE id=?',result.level2.partner);
+      if (accL2?.tg) await notifyParticipant(accL2.tg,'Начислено '+result.level2.amount+' ₽ (5% за участника) по заявке №'+x.id+'.');
+    }
     const lines=['Начислено '+result.level1.amount+' ₽ участнику №'+result.level1.partner+' (20%)'];
     if (result.level2) lines.push('Второй уровень: '+result.level2.amount+' ₽ участнику №'+result.level2.partner+' (5%)');
     if (result.level1.capped) lines.push('Потолок 2 000 ₽ по этому ученику достигнут.');
