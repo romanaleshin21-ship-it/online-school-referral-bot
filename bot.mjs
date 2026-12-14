@@ -113,8 +113,8 @@ const copyButtons = (text,link) => {
   return rows;
 };
 const owner = () => Number(setting('owner') || process.env.OWNER_TELEGRAM_ID || 0);
-async function notify(message) {
-  if (owner()) await send('admin',owner(),message).catch(e=>{ log.log({level:'warn',scope:'admin',action:'notify_failed',error:e.message}); console.warn(e.message); });
+async function notify(message, rows) {
+  if (owner()) await send('admin',owner(),message,rows||[]).catch(e=>{ log.log({level:'warn',scope:'admin',action:'notify_failed',error:e.message}); console.warn(e.message); });
 }
 const STATE_TTL_MINUTES = 30;
 function state(scope,id,value) {
@@ -209,7 +209,8 @@ async function partner(user,txt,cb) {
     if (result.changes) {
       action(ref,'Заявка №'+result.lastInsertRowid);
       await notifyParticipant(id,'Заявка №'+result.lastInsertRowid+' принята. Координатор свяжется с вами в Telegram, уточнит стоимость и время пробного урока.');
-      await notify('Новая заявка №'+result.lastInsertRowid+' от участника №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000));
+      await notify('Новая заявка №'+result.lastInsertRowid+' от участника №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000),
+        [[button('Открыть заявку','leadview:'+result.lastInsertRowid),button('Написать ученику','leadwrite:'+result.lastInsertRowid)]]);
     }
     return s('Спасибо! Заявка №'+result.lastInsertRowid+' зарегистрирована.\n\nЧто дальше: координатор EDUCATION TRAFFIC напишет вам в Telegram в течение рабочего дня, уточнит стоимость и время и запишет на бесплатный пробный урок 45–60 минут.',[[button('Узнать статус','lead_status')]]);
   }
@@ -566,7 +567,10 @@ async function admin(user,txt,cb) {
       const d=new Date(iso); if(isNaN(d)) return raw;
       return new Date(d.getTime()+3*3600*1000).toISOString().slice(0,16).replace('T',' ');};
     const msk=toMsk(p.registered_at||p.created);
-    return s('№'+p.id+' · '+p.name+'\nРегистрация (МСК): '+msk+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nПриглашённые участники: '+(get('SELECT COUNT(*) c FROM people WHERE ref=?',p.id).c)+'\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
+    const fim=all('SELECT amount,paid_amount FROM finance WHERE partner=?',p.id);
+    const fimAccr=fim.reduce((a,r)=>a+r.amount,0), fimPaid=fim.reduce((a,r)=>a+r.paid_amount,0);
+    const moneyLine='\n💰 Начислено: '+fimAccr+' ₽ · выплачено: '+fimPaid+' ₽ · к выдаче: '+(fimAccr-fimPaid)+' ₽\n';
+    return s('№'+p.id+' · '+p.name+moneyLine+'\nРегистрация (МСК): '+msk+'\nПригласил: '+(p.ref||'самостоятельно')+'\nТелефон: '+(p.phone||'не указан')+'\nКарта: '+(p.payout_card||'не указана')+'\nБанк: '+(p.payout_bank||'не указан')+'\n\nПриглашённые участники: '+(get('SELECT COUNT(*) c FROM people WHERE ref=?',p.id).c)+'\nУченики\n'+limits(all('SELECT * FROM leads WHERE partner=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name+' · '+x.status))+'\n\nУчастники\n'+limits(all('SELECT * FROM people WHERE ref=? ORDER BY id DESC LIMIT 12',p.id).map(x=>'№'+x.id+' · '+x.name))+'\n\nАктивность (UTC)\n'+limits(history.map(x=>x.time+' · '+x.action)));
   }
   if (cb==='leads'||command==='leads') {
     const rows=all('SELECT * FROM leads WHERE id>? ORDER BY id DESC LIMIT 20',Number(arg)||0);
@@ -575,9 +579,16 @@ async function admin(user,txt,cb) {
       const when=(x.created_at||'').slice(0,16).replace('T',' ');
       return '№'+x.id+' · '+x.status+' · от №'+x.partner+'\n  '+who+' · '+when+'\n  '+what+'\n  карточка: /lead '+x.id;})),[...adminNav]);
   }
+  if (cb?.startsWith('leadview:')) return admin({id},'/lead',(cb.split(':')[1]||''));
+  if (cb?.startsWith('leadwrite:')) return s('Напиши: /leadmsg '+(cb.split(':')[1]||'')+' текст сообщения ученику',[[button('← К заявке','leadview:'+(cb.split(':')[1]||''))],...adminNav]);
   if (command==='lead') {
     const x=get('SELECT * FROM leads WHERE id=?',Number(arg));
-    return s(x?'Заявка №'+x.id+' · '+x.status+'\nУчастник №'+x.partner+'\n'+x.name+' · '+(x.username?'@'+x.username:'Telegram ID '+x.tg)+'\n'+x.comment+'\n\n/leadmsg '+x.id+' текст':'Заявка не найдена.');
+    if (!x) return s('Заявка не найдена.');
+    const f=all('SELECT level,amount,paid_amount FROM finance WHERE lead=?',x.id);
+    const accr=f.reduce((sum,r)=>sum+r.amount,0), pl=f.reduce((sum,r)=>sum+r.paid_amount,0);
+    const money=f.length?('\n\n💰 Начислено: '+accr+' ₽ · выплачено: '+pl+' ₽ · к выдаче: '+(accr-pl)+' ₽'):
+      '\n\n💰 Начислений ещё нет (/credit '+x.id+' 2000)';
+    return s('Заявка №'+x.id+' · '+x.status+'\nУчастник №'+x.partner+'\n'+x.name+' · '+(x.username?'@'+x.username:'Telegram ID '+x.tg)+'\n'+x.comment+money+'\n\n/leadmsg '+x.id+' текст — написать ученику');
   }
   if (command==='leadmsg' || command==='reply') {
     const parsed=/^(\d+)\s+([\s\S]+)$/.exec(arg);
@@ -619,7 +630,8 @@ async function admin(user,txt,cb) {
       GROUP BY p.id HAVING accrued>0 OR students>0 ORDER BY pending DESC, accrued DESC`);
     if (!rows.length) return s('Начислений пока нет.',[...adminNav]);
     const items=rows.map(x=>'№'+x.id+' '+x.name+'\n  учеников: '+x.students+' · начислено '+x.accrued+' ₽ · выплачено '+x.paid+' ₽ · к выплате '+x.pending+' ₽'+(x.l2?' · 5%-строк: '+x.l2:''));
-    return s('💰 Итоги по людям\n\n'+limits(items),[...adminNav]);
+    const tot=rows.reduce((a,x)=>({accrued:a.accrued+x.accrued,paid:a.paid+x.paid,pending:a.pending+x.pending}),{accrued:0,paid:0,pending:0});
+    return s('💰 Итоги по людям · начислено '+tot.accrued+' ₽ · выплачено '+tot.paid+' ₽ · к выдаче '+tot.pending+' ₽\n\n'+limits(items)+'\n\nКарточка человека: /person номер',[...adminNav]);
   }
   if (cb==='accruals'||command==='accruals') {
     const rows=all('SELECT f.lead, f.partner, f.level, f.amount, f.paid_amount FROM finance f WHERE f.id>? ORDER BY f.id DESC LIMIT 25',Number(arg)||0);
@@ -670,7 +682,13 @@ async function admin(user,txt,cb) {
   }
   if (command==='status') {
     const [key,keyword]=arg.split(/\s+/);
-    if (!Object.hasOwn(statuses,keyword||'')) return s('Формат /status номер new|contact|paid|closed|refund');
+    // Принимаем и русские слова, и английские ключи: в интерфейсе статусы русские,
+    // и владелец естественно пишет «в работе», а не contact.
+    const RU_ALIASES={'новая':'new','новый':'new','нова':'new','в работе':'contact','связались':'contact','оплачена':'paid','оплачено':'paid','оплачен':'paid','проведена':'closed','закрыта':'closed','отказ':'refund','возврат':'refund'};
+    const normKeyword=String(keyword||'').toLowerCase();
+    const alias=RU_ALIASES[normKeyword];
+    if (!Object.hasOwn(statuses,keyword||'') && !alias) return s('Формат: /status номер статус\nСтатусы: новая · в работе · оплачена · проведена · отказ\n(можно и латиницей: new, contact, paid, closed, refund)');
+    if (alias) keyword=alias;
     const x=get('SELECT * FROM leads WHERE id=?',Number(key));
     if (!x) return s('Заявка не найдена.');
     const target=statuses[keyword];
