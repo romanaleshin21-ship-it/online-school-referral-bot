@@ -11,6 +11,8 @@ import { buildXlsx, csvToRows } from './lib/xlsx.mjs';
 const DB_PATH = process.env.BOT_DB || (process.argv.includes('--self-test') || process.argv.includes('--owner-code') ? ':memory:' : fileURLToPath(new URL('./data.sqlite', import.meta.url)));
 const { db, get, all, run, exec, transaction } = openDb(DB_PATH);
 migrate(db);
+// Локальный «мини-Телеграм» для многопользовательских прогонов: TELEGRAM_API_BASE=http://127.0.0.1:8899
+const API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/$/,'');
 const log = makeLogger({ db, file: process.env.BOT_LOG_FILE || (DB_PATH === ':memory:' ? null : DB_PATH + '.log') });
 const setting = key => get('SELECT value FROM settings WHERE key=?',key)?.value;
 const save = (key,value) => run('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,String(value));
@@ -40,7 +42,7 @@ const tokens = {partner:process.env.PARTNER_BOT_TOKEN,admin:process.env.ADMIN_BO
 async function api(scope,method,body={}) {
   let response;
   try {
-    response = await fetch('https://api.telegram.org/bot'+tokens[scope]+'/'+method,{
+    response = await fetch(API_BASE+'/bot'+tokens[scope]+'/'+method,{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
       signal:AbortSignal.timeout(45000)
     });
@@ -58,7 +60,7 @@ async function sendDocument(scope,chatId,fileName,content,caption='',mime='text/
   const tail='\r\n--'+boundary+'--\r\n';
   const payload=Buffer.isBuffer(content)?content:Buffer.from(String(content),'utf8');
   const body=Buffer.concat([Buffer.from(head,'utf8'),payload,Buffer.from(tail,'utf8')]);
-  const response=await fetch('https://api.telegram.org/bot'+tokens[scope]+'/sendDocument',{
+  const response=await fetch(API_BASE+'/bot'+tokens[scope]+'/sendDocument',{
     method:'POST',headers:{'Content-Type':'multipart/form-data; boundary='+boundary},body,signal:AbortSignal.timeout(60000)
   });
   const data=await response.json();
@@ -137,6 +139,7 @@ function partnerMenu(s,p) {
 async function partner(user,txt,cb) {
   const id=user.id, s=(t,r)=>send('partner',id,t,r), p=get('SELECT * FROM people WHERE tg=?',id);
   const current=state('partner',id);
+  if (process.env.DEBUG_STATE) console.log('DBG state for',id,'=',JSON.stringify(current));
   const start=/^\/start(?: (\S+))?$/.exec(txt);
   if (start) {
     state('partner',id,'');
