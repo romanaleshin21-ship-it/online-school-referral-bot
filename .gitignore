@@ -8,3 +8,10 @@
 *.log
 *.pid
 node_modules/
+docs/
+.codegraph/
+data.sqlite*
+*.log
+
+# демо-база и её документация — в репозиторий
+!db/demo.sqlite
