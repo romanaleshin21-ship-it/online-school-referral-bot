@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { faq, checklist, scripts, businessCards } from './content-faq.mjs';
 import { guides, extraGuides, objections, businessCard, invitations, lessons, programTerms, teachers, teacherIntro, parentMeetings, presentation } from './content.mjs';
@@ -79,6 +80,30 @@ async function sendDocument(scope,chatId,fileName,content,caption='',mime='text/
   if (!data.ok) { log.log({level:'error',scope,action:'sendDocument',error:'Telegram '+data.error_code+' '+(data.description||'')}); throw Error('sendDocument — Telegram '+data.error_code); }
   return data.result;
 }
+async function sendVideoNote(scope,chatId,filePath,caption='') {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const boundary='----hermesvn'+Date.now();
+  const head='--'+boundary+'\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'+chatId+'\r\n';
+  const tail='\r\n--'+boundary+'--\r\n';
+  const body=Buffer.concat([
+    Buffer.from(head,'utf8'),
+    Buffer.from('--'+boundary+'\r\nContent-Disposition: form-data; name="video_note"; filename="circle.mp4"\r\nContent-Type: video/mp4\r\n\r\n','utf8'),
+    fs.readFileSync(filePath),
+    Buffer.from(tail,'utf8'),
+  ]);
+  const response=await fetch(API_BASE+'/bot'+tokens[scope]+'/sendVideoNote',{
+    method:'POST',headers:{'Content-Type':'multipart/form-data; boundary='+boundary},body,
+    signal:AbortSignal.timeout(120000)
+  });
+  const data=await response.json();
+  if (!data.ok) { log.log({level:'warn',scope,action:'sendVideoNote',error:'Telegram '+data.error_code+' '+(data.description||'')}); return null; }
+  return data.result;
+}
+// Кружок-приветствие: показываем один раз на самом первом /start.
+const ASSETS = new URL('./assets/', import.meta.url).pathname;
+const WELCOME_CIRCLE = process.env.WELCOME_CIRCLE || ASSETS + 'welcome-circle.mp4';
+const PRESENTATION_PDF = process.env.PRESENTATION_PDF || ASSETS + 'roditelskoe-sobranie.pdf';
+const PRESENTATION_PPTX = process.env.PRESENTATION_PPTX || ASSETS + 'roditelskoe-sobranie.pptx';
 const back = [button('← Назад','menu')];
 function send(scope,id,message,rows=[],extra={}) {
   // Страховка: Telegram отвечает 400 «expected an Array of InlineKeyboardButton»,
@@ -137,6 +162,9 @@ function state(scope,id,value) {
 const link = (p,type) => 'https://t.me/'+publicName+'?start='+type+'_'+p;
 // Главная воронка — ученики: ссылка включена по умолчанию, флаг остаётся для отключения.
 const studentLinkEnabled = () => setting('student_link_enabled') !== '0';
+// Кому передаём найденного ученика (клиента). Задаётся владельцем через /studentcontact.
+const studentContact = () => (setting('student_contact') || 'EssentialRepet').replace(/^@/, '');
+const studentContactLink = () => 'https://t.me/' + studentContact();
 const leadLink = p => studentLinkEnabled() ? link(p.id,'lead') : null;
 function register(user,ref,extra={}) {
   const result=run('INSERT INTO people(tg,name,ref,registered_at) VALUES(?,?,?,?) ON CONFLICT(tg) DO NOTHING',user.id,user.first_name,ref,new Date().toISOString());
@@ -180,6 +208,12 @@ async function partner(user,txt,cb) {
       return s('Оставьте заявку на подбор репетитора: напишите класс, экзамен, предмет и удобное время. Отправляя сообщение, вы соглашаетесь передать эти данные координатору EDUCATION TRAFFIC, чтобы он связался с вами в Telegram, уточнил цену и помог записаться на бесплатный пробный урок.',[[button('Отмена','cancel')]]);
     }
     if (p) return partnerMenu(s,p);
+    // Первый запуск без параметров: сначала кружок-приветствие, потом обычный текст.
+    const seen=setting('welcome_shown:'+id);
+    if (!start[1] && !seen) {
+      save('welcome_shown:'+id,'1');
+      await sendVideoNote('partner',id,WELCOME_CIRCLE);
+    }
     const ref=/^ref_(\d+)$/.exec(start[1]||'');
     const inviter=ref&&person(Number(ref[1]));
     if (ref && !inviter) return s('Ссылка приглашения устарела: такого участника больше нет. Зарегистрируйся без пригласившего — выбери «Пришёл сам».',[[button('Зарегистрироваться','join')]]);
@@ -212,7 +246,7 @@ async function partner(user,txt,cb) {
       await notify('Новая заявка №'+result.lastInsertRowid+' от участника №'+ref+'\n'+user.first_name+(user.username?' · @'+user.username:'')+' · Telegram ID '+id+'\n'+txt.slice(0,1000),
         [[button('Открыть заявку','leadview:'+result.lastInsertRowid),button('Написать ученику','leadwrite:'+result.lastInsertRowid)]]);
     }
-    return s('Спасибо! Заявка №'+result.lastInsertRowid+' зарегистрирована.\n\nЧто дальше: координатор EDUCATION TRAFFIC напишет вам в Telegram в течение рабочего дня, уточнит стоимость и время и запишет на бесплатный пробный урок 45–60 минут.',[[button('Узнать статус','lead_status')]]);
+    return s('Спасибо! Заявка №'+result.lastInsertRowid+' зарегистрирована.\n\nЧто дальше: координатор @'+studentContact()+' (https://t.me/'+studentContact()+') напишет вам в Telegram в течение рабочего дня, уточнит стоимость и время и запишет на бесплатный пробный урок 45–60 минут.',[[button('Узнать статус','lead_status')]]);
   }
   if (!p) {
     // Ученик, который уже оставил заявку, не должен попадать в тупик — показываем её статус.
@@ -318,7 +352,7 @@ async function partner(user,txt,cb) {
     if (!url) return s('Ссылка для учеников сейчас отключена владельцем.',[[button('Профиль','profile')],back]);
     const text='Здравствуйте! Я помогаю подобрать репетитора под цель ребёнка. Пробный урок 45–60 минут: разбор одного слабого места и честная обратная связь. Записаться можно здесь: '+url;
     const cardText=businessCard.student.replace(/\{name\}/g,p.name).replace(/\{link\}/g,url);
-    return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>\n\n📇 Визитка (для пересылки):\n\n<code>'+htmlEscape(cardText)+'</code>',[
+    return send('partner',id,'🎯 Твоя ссылка для учеников\n\n<code>'+htmlEscape(url)+'</code>\n\n👤 Найденного ученика передавай координатору: @'+studentContact()+'\n'+studentContactLink()+'\n\nГотовое сообщение — скопируй и отправь:\n\n<code>'+htmlEscape(text)+'</code>\n\n📇 Визитка (для пересылки):\n\n<code>'+htmlEscape(cardText)+'</code>',[
       ...(copyButtons(text)||[]).map(b=>[b]),
       ...(text.length>250?[[{text:'📋 Скопировать готовое сообщение',copy_text:{text:text.slice(0,250)}}]]:[]),
       ...(copyButtons(cardText)||[]).map(b=>[b]),
@@ -503,9 +537,25 @@ async function partner(user,txt,cb) {
   if (cb==='parents') return s('🎤 '+parentMeetings.title+'\n\n'+parentMeetings.intro,[
     [button('Инструкция: как договориться','pm:steps')],
     [button('Презентация (5 слайдов)','pm:slides'),button('Чек-лист родителям','pm:handout')],
+    [button('📄 Презентация PDF','pm:pdf'),button('📊 Презентация PPTX','pm:pptx')],
     back
   ]);
   if (cb==='pm:steps') return s('🎤 '+parentMeetings.title+' — инструкция\n\n'+parentMeetings.steps.map((t,i)=>(i+1)+'. '+t).join('\n\n')+'\n\nПравила\n'+parentMeetings.rules.map(r=>'• '+r).join('\n'),[[button('К презентации','pm:slides')],back]);
+  if (cb==='pm:pdf' || cb==='pm:pptx') {
+    const isPdf=cb==='pm:pdf';
+    const file=isPdf?PRESENTATION_PDF:PRESENTATION_PPTX;
+    if (!fs.existsSync(file)) return s('Файл презентации пока не загружен на сервер.',[[button('К собраниям','parents')],back]);
+    try {
+      await sendDocument('partner',id,isPdf?'roditelskoe-sobranie.pdf':'roditelskoe-sobranie.pptx',
+        fs.readFileSync(file),
+        isPdf?'Презентация для родительского собрания (PDF)':'Презентация для родительского собрания (PowerPoint)',
+        isPdf?'application/pdf':'application/vnd.openxmlformats-officedocument.presentationml.presentation');
+      return s('Файл отправлен выше. Покажи его на собрании с проектора.',[[button('К собраниям','parents')],back]);
+    } catch (error) {
+      log.log({level:'error',scope:'partner',tg:id,action:'presentation_'+cb,error:error.message});
+      return s('Не удалось отправить файл: '+error.message,[[button('К собраниям','parents')],back]);
+    }
+  }
   if (cb==='pm:file') {
     try {
       await sendDocument('partner',id,'roditelskoe-sobranie.html',presentationHtml(p.name),'Презентация для родительского собрания — открой в браузере, листай стрелками','text/html');
@@ -703,6 +753,13 @@ async function admin(user,txt,cb) {
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return s('Статус заявки обновлён. Уже начисленное вознаграждение сохранено.');
   }
+  if (command==='studentcontact') {
+    const value=String(arg||'').trim().replace(/^@/,'').replace(/^https?:\/\/t\.me\//,'');
+    if (!value) return s('Сейчас учеников передаём: @'+studentContact()+'\nhttps://t.me/'+studentContact()+'\n\nСменить: /studentcontact username');
+    if (!/^[A-Za-z0-9_]{4,32}$/.test(value)) return s('Некорректный username. Пример: /studentcontact EssentialRepet');
+    save('student_contact',value);
+    return s('Учеников теперь передаём: @'+value+'\nhttps://t.me/'+value+'\n\nУчастники увидят это в разделе «Ссылка для учеников».');
+  }
   if (command==='credit') {
     const input=/^(\d+)\s+([1-9]\d{0,7})(?:\s+(\S{1,32}))?$/.exec(arg);
     if (!input) return s('Формат: /credit номер_заявки стоимость_урока [метка_урока]\nПример: /credit 1 2000 u12\nМетка защищает от повторного начисления за тот же урок.');
@@ -837,6 +894,7 @@ if (process.argv.includes('--self-test')) {
   assert.ok(sent.at(-1).text.includes('https://t.me/example_bot?start=lead_100'),'ссылка ученика включена по умолчанию — это главная воронка');
   await partner({id:11},'','mylink');
   assert.ok(sent.at(-1).text.includes('start=lead_100'),'кнопка «Ссылка для учеников» отдаёт ссылку и готовое сообщение');
+  assert.ok(sent.at(-1).text.includes('@EssentialRepet'),'экран ссылки называет координатора для передачи учеников');
   save('student_link_enabled','0');
   await partner({id:11},'','mylink');
   assert.ok(sent.at(-1).text.includes('отключена владельцем'),'флаг 0 отключает ссылку — проверили обратное состояние');
